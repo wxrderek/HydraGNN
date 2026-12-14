@@ -3,7 +3,7 @@
 # References: Joergensen and Bhowmik, NeurIPS 2020 workshop (invariant, ProbeMessageModel) and
 # npj Comput. Mater. 8, 183 (2022) (equivariant, PainnProbeMessageModel), references/deepdft/
 # Source: references/deepdft/deepdft_code/densitymodel.py, MIT license, see
-# hydragnn/utils/model/deepdft/LICENSE_DeepDFT.txt
+# hydragnn/models/backends/deepdft/LICENSE_DeepDFT.txt
 # Ported by: Derek Wang
 #
 # The module and attribute names are those of the reference, so its state dict maps directly. The

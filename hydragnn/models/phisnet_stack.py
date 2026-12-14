@@ -1,7 +1,7 @@
 ###########################################################################################
 # PhiSNet atomic representation network as a HydraGNN backbone
 # Reference: Unke et al., NeurIPS 2021 (references/phisnet/), Section 3.2, Equations 14 and 15
-# Source: nablaDFT PhiSNet, nn/neural_network.py, MIT license, see hydragnn/utils/model/phisnet/LICENSE_nablaDFT.txt
+# Source: nablaDFT PhiSNet, nn/neural_network.py, MIT license, see hydragnn/models/backends/phisnet/LICENSE_nablaDFT.txt
 # Ported by: Derek Wang
 ###########################################################################################
 

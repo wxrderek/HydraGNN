@@ -36,8 +36,8 @@ from hydragnn.models.painn_stack import PAINNStack
 from hydragnn.models.mace_stack import MACEStack
 from hydragnn.models.allscaip_stack import AllScAIPStack
 from hydragnn.models.uma_stack import UMAStack
-from hydragnn.models.PhiSNetStack import PhiSNetStack
-from hydragnn.models.DeepDFTStack import DeepDFTPaiNNStack, DeepDFTSchNetStack
+from hydragnn.models.phisnet_stack import PhiSNetStack
+from hydragnn.models.deepdft_stack import DeepDFTPaiNNStack, DeepDFTSchNetStack
 from hydragnn.models.heterogeneous import (
     HeteroGINStack,
     HeteroSAGEStack,

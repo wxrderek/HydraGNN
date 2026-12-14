@@ -1,7 +1,7 @@
 ###########################################################################################
 # PhiSNet block-wise equivariant matrix head for density matrices, around a PhiSNet backbone
 # Reference: Unke et al., NeurIPS 2021 (references/phisnet/), Section 3.2, Equations 16-19, supplement S3.2
-# Source: nablaDFT PhiSNet, nn/neural_network.py, MIT license, see hydragnn/utils/model/phisnet/LICENSE_nablaDFT.txt
+# Source: nablaDFT PhiSNet, nn/neural_network.py, MIT license, see hydragnn/models/backends/phisnet/LICENSE_nablaDFT.txt
 # Ported by: Derek Wang
 ###########################################################################################
 
@@ -23,7 +23,7 @@ from torch.nn import Linear, Module, ModuleList
 
 from hydragnn.decoders.schur.losses import elementwise_residual
 from hydragnn.decoders.schur.model import dense_from_padded_target, trace_normalize
-from hydragnn.models.PhiSNetStack import PhiSNetStack
+from hydragnn.models.phisnet_stack import PhiSNetStack
 from hydragnn.models.backends.phisnet.layers import (
     PairMixing,
     ResidualStack,

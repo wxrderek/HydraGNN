@@ -3,7 +3,7 @@
 # References: Joergensen and Bhowmik, NeurIPS 2020 workshop (invariant model, AtomRepresentationModel)
 # and npj Comput. Mater. 8, 183 (2022) (equivariant model, PainnAtomRepresentationModel), references/deepdft/
 # Source: references/deepdft/deepdft_code/densitymodel.py, MIT license, see
-# hydragnn/utils/model/deepdft/LICENSE_DeepDFT.txt
+# hydragnn/models/backends/deepdft/LICENSE_DeepDFT.txt
 # Ported by: Derek Wang
 #
 # One conv is one interaction step of the reference. The node states after every step are what the

@@ -158,7 +158,7 @@ class DeepDFTDensityModel(Module):
     ):
         super().__init__()
         from hydragnn.models.base import Base
-        from hydragnn.models.DeepDFTStack import DeepDFTPaiNNStack, DeepDFTSchNetStack
+        from hydragnn.models.deepdft_stack import DeepDFTPaiNNStack, DeepDFTSchNetStack
         from hydragnn.models.painn_stack import PAINNStack
 
         if not isinstance(backbone, Base):

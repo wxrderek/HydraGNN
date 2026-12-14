@@ -1,5 +1,5 @@
 ###########################################################################################
-# Checks of the DeepDFT port and density model (hydragnn/decoders/deepdft/, hydragnn/models/DeepDFTStack.py)
+# Checks of the DeepDFT port and density model (hydragnn/decoders/deepdft/, hydragnn/models/deepdft_stack.py)
 #
 #   T1  port against the reference code with the released QM9 weights, both variants, float64
 #   T2  rotation, translation and atom permutation of the predicted densities, all four atom-model and decoder pairs

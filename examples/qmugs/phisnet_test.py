@@ -1,5 +1,5 @@
 '''
-Verification of the PhiSNet backbone (hydragnn/models/PhiSNetStack.py) and matrix head
+Verification of the PhiSNet backbone (hydragnn/models/phisnet_stack.py) and matrix head
 (hydragnn/decoders/phisnet/model.py).
 
 Everything runs in float64 on CPU, on real molecules from the MD17 ethanol and QMugs baseline pickles.

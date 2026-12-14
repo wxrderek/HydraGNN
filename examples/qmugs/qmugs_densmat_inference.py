@@ -25,23 +25,23 @@ rng = np.random.default_rng(random_state)
 
 import hydragnn
 
-from hydragnn.utils.datasets.distdataset import DistDataset
-from hydragnn.utils.datasets.pickledataset import (
+from hydragnn.data.distdataset import DistDataset
+from hydragnn.data.pickledataset import (
     SimplePickleWriter,
     SimplePickleDataset,
 )
 
 try:
-    from hydragnn.utils.datasets.adiosdataset import AdiosWriter, AdiosDataset
+    from hydragnn.data.adiosdataset import AdiosWriter, AdiosDataset
 except ImportError:
     pass
 
 from hydragnn.models.create import create_model_config
-from hydragnn.train.train_validate_test import move_batch_to_device, resolve_precision, get_autocast_and_scaler
-from hydragnn.utils.distributed import get_device
-from hydragnn.utils.input_config_parsing.config_utils import update_config
+from hydragnn.train.precision import move_batch_to_device, resolve_precision, get_autocast_and_scaler
+from hydragnn.distributed import get_device
+from hydragnn.config.config_utils import update_config
 from hydragnn.utils.print.print_utils import iterate_tqdm, log
-from hydragnn.utils.model import print_model
+from hydragnn.models.utils import print_model
 
 try:
     import psi4
@@ -525,7 +525,7 @@ if __name__ == "__main__":
     # ----------------------------------------------------------------------------------------------------
     # distributed setup
 
-    comm_size, rank = hydragnn.utils.distributed.setup_ddp()
+    comm_size, rank = hydragnn.distributed.setup_ddp()
     comm = MPI.COMM_WORLD
     world_size = comm.Get_size()
     rank = comm.Get_rank()
@@ -540,7 +540,7 @@ if __name__ == "__main__":
     )
     log_name = args.log
     hydragnn.utils.print.setup_log(log_name)
-    writer = hydragnn.utils.model.get_summary_writer(log_name)
+    writer = hydragnn.models.utils.get_summary_writer(log_name)
 
     log("Command: {0}\n".format(" ".join([x for x in sys.argv])), rank=0)
     log(f'Random seed used for run: {random_state}', rank=0)

@@ -30,3 +30,4 @@ references/*
   *.pkl
   *.bp/
   *.bp
+hydragnn_venv/

@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import torch  # noqa: F401  (must load before mpi4py)
 from mpi4py import MPI
 
 import matplotlib as mpl
@@ -10,18 +11,18 @@ import matplotlib as mpl
 mpl.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import torch
 import torch.distributed as dist
 
 import hydragnn
-from hydragnn.train.train_validate_test import test
-from hydragnn.utils.distributed import setup_ddp
-from hydragnn.utils.input_config_parsing.config_utils import update_config
-from hydragnn.utils.input_config_parsing import edge_type_dims, get_variable_schema
-from hydragnn.utils.model import load_existing_model
+from hydragnn.train.loops import test
+from hydragnn.distributed import setup_ddp
+from hydragnn.config.config_utils import update_config
+from hydragnn.config import edge_type_dims, get_variable_schema
+from hydragnn.models.utils import load_existing_model
 
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
-from hydragnn.utils.datasets.hdf5dataset import HDF5Dataset
+from hydragnn.data.pickledataset import SimplePickleDataset
+from hydragnn.data.hdf5dataset import HDF5Dataset
+from hydragnn.preprocess.graph_samples_checks_and_updates import gather_hetero_deg
 
 from opf_solution_utils import (
     HeteroFromHomogeneousDataset,
@@ -29,15 +30,13 @@ from opf_solution_utils import (
     NodeTargetDatasetAdapter,
     OPFDomainLoss,
     OPFEnhancedModelWrapper,
-    compute_pna_deg_for_hetero_dataset,
     validate_opf_variable_schema,
     info,
-    resolve_edge_feature_schema,
     resolve_node_target_type,
 )
 
 try:
-    from hydragnn.utils.datasets.adiosdataset import AdiosDataset
+    from hydragnn.data.adiosdataset import AdiosDataset
 except ImportError:
     AdiosDataset = None
 
@@ -293,7 +292,7 @@ if __name__ == "__main__":
     arch_config = config.setdefault("NeuralNetwork", {}).setdefault("Architecture", {})
     if arch_config.get("mpnn_type") == "HeteroPNA" and not arch_config.get("pna_deg"):
         info("Computing pna_deg for HeteroPNA from inference dataset")
-        pna_deg = compute_pna_deg_for_hetero_dataset(trainset, verbosity=2)
+        pna_deg = gather_hetero_deg(trainset)
         arch_config["pna_deg"] = pna_deg
         arch_config["max_neighbours"] = max(0, len(pna_deg) - 1)
 
@@ -335,7 +334,7 @@ if __name__ == "__main__":
         domain_loss.enabled = False
         model = OPFEnhancedModelWrapper(model, domain_loss)
 
-    model = hydragnn.utils.distributed.distributed_model_wrapper(
+    model = hydragnn.distributed.distributed_model_wrapper(
         model, None, config["Verbosity"]["level"]
     )[0]
 

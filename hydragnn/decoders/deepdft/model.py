@@ -24,7 +24,7 @@ from torch.nn import Module
 from hydragnn.decoders.deepdft.probe import EquivariantProbeModel, InvariantProbeModel
 from hydragnn.decoders.schur.model import dense_from_padded_target
 from hydragnn.domain_losses.electron_density import basis_values, load_basis_table
-from hydragnn.utils.model.deepdft.layers import BOHR_IN_ANGSTROM, edge_vectors, pairs_within_cutoff
+from hydragnn.models.backends.deepdft.layers import BOHR_IN_ANGSTROM, edge_vectors, pairs_within_cutoff
 
 ANGSTROM_TO_BOHR = 1.0 / BOHR_IN_ANGSTROM
 # electrons per cubic bohr to electrons per cubic Angstrom
@@ -157,9 +157,9 @@ class DeepDFTDensityModel(Module):
         point_chunk: int = 2048,
     ):
         super().__init__()
-        from hydragnn.models.Base import Base
+        from hydragnn.models.base import Base
         from hydragnn.models.DeepDFTStack import DeepDFTPaiNNStack, DeepDFTSchNetStack
-        from hydragnn.models.PAINNStack import PAINNStack
+        from hydragnn.models.painn_stack import PAINNStack
 
         if not isinstance(backbone, Base):
             raise ValueError(f'the DeepDFT decoder needs a HydraGNN Base backbone, got {type(backbone).__name__}')

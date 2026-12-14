@@ -17,22 +17,21 @@ import matplotlib as mpl
 mpl.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import torch
 import torch.distributed as dist
 from mpi4py import MPI
 
 import hydragnn
 from hydragnn.postprocess.postprocess import output_denormalize
-from hydragnn.train.train_validate_test import test
-from hydragnn.utils.datasets.hdf5dataset import HDF5Dataset
-from hydragnn.utils.distributed import setup_ddp
-from hydragnn.utils.input_config_parsing.config_utils import update_config
-from hydragnn.utils.model import load_existing_model
+from hydragnn.train.loops import test
+from hydragnn.data.hdf5dataset import HDF5Dataset
+from hydragnn.distributed import setup_ddp
+from hydragnn.config.config_utils import update_config
+from hydragnn.models.utils import load_existing_model
 
 
-def _plot_parity(true_values, pred_values, out_dir, name="opf_solution"):
-    true_arr = true_values.detach().cpu().numpy().reshape(-1, true_values.shape[-1])
-    pred_arr = pred_values.detach().cpu().numpy().reshape(-1, pred_values.shape[-1])
+def _plot_parity(true_values, pred_values, out_dir, dim, name="opf_solution"):
+    true_arr = true_values.detach().cpu().numpy().reshape(-1, dim)
+    pred_arr = pred_values.detach().cpu().numpy().reshape(-1, dim)
 
     for dim in range(true_arr.shape[1]):
         t = true_arr[:, dim]
@@ -120,7 +119,7 @@ def main():
         config=config["NeuralNetwork"],
         verbosity=config["Verbosity"]["level"],
     )
-    model = hydragnn.utils.distributed.distributed_model_wrapper(
+    model = hydragnn.distributed.distributed_model_wrapper(
         model, None, config["Verbosity"]["level"]
     )[0]
 
@@ -157,7 +156,12 @@ def main():
             p = predicted_values[ihead].detach().cpu().numpy()
             mae = float(np.mean(np.abs(p - t)))
             metrics["mae"].append(mae)
-            _plot_parity(true_values[ihead], predicted_values[ihead], out_dir)
+            _plot_parity(
+                true_values[ihead],
+                predicted_values[ihead],
+                out_dir,
+                config["NeuralNetwork"]["Variables_of_interest"]["output_dim"][ihead],
+            )
 
         with open(os.path.join(out_dir, "test_metrics.json"), "w") as fh:
             json.dump(metrics, fh, indent=2)

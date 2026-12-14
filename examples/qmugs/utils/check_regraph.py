@@ -26,7 +26,7 @@ import numpy as np
 import torch
 from torch_geometric.data import Data
 from torch_geometric.transforms import RadiusGraph
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+from hydragnn.data.pickledataset import SimplePickleDataset
 
 SPLITS = ['trainset', 'valset', 'testset']
 GRAPH_FIELDS = {'edge_index', 'edge_attr', 'edge_shifts'}

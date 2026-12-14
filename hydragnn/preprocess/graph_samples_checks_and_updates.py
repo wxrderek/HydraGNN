@@ -13,7 +13,7 @@ import torch
 from torch_scatter import scatter
 from torch_geometric.transforms import RadiusGraph
 from torch_geometric.data import Data
-from torch_geometric.utils import remove_self_loops, degree
+from torch_geometric.utils import degree
 from torch_geometric.data.datapipes import functional_transform
 from torch_geometric.transforms import LocalCartesian, Distance
 from torch_geometric.nn.models.schnet import RadiusInteractionGraph
@@ -22,9 +22,8 @@ import ase
 import ase.neighborlist
 import numpy as np
 import os
-from typing import Tuple
 
-from hydragnn.utils.distributed import get_device
+from hydragnn.distributed import get_device
 
 import vesin
 
@@ -50,7 +49,7 @@ def check_if_graph_size_variable(train_loader, val_loader, test_loader):
 
 
 def check_if_graph_size_variable_dist(train_loader, val_loader, test_loader):
-    from hydragnn.utils.distributed import get_device
+    from hydragnn.distributed import get_device
 
     assert torch.distributed.is_initialized()
     graph_size_variable = False
@@ -244,13 +243,34 @@ class RadiusGraphPBC(RadiusGraph):
             np.stack([edge_src, edge_dst], axis=0).astype(np.int64)
         ).to(device)
 
-        # Compute edge_shifts: multiply integer cell shifts by ORIGINAL cell vectors
-        # (not the modified cell used for vesin, which has large values in non-periodic directions)
-        data.edge_shifts = torch.from_numpy(
-            (edge_cell_shifts @ cell_np).astype(
-                np.float32 if dtype == torch.float32 else np.float64
+        # Keep the discrete periodic-image label for every edge.  For example,
+        # [1, 0, -1] means the neighbour lives one cell away in +x and one
+        # cell away in -z.  The label must be an integer: it is fixed graph
+        # topology, while the Cartesian edge shift changes with the cell.
+        # Stored as int8 (3 bytes/edge instead of 24 for int64); image indices
+        # beyond +/-127 would require an unphysically large radius.
+        # Not consumed by any model yet: reserved for stress / cell-gradient
+        # calculations (d edge_vec / d cell = integer_edge_shifts).  Dataset
+        # loaders with explicit key lists must opt in to load it.
+        int8_info = np.iinfo(np.int8)
+        if edge_cell_shifts.size > 0 and (
+            edge_cell_shifts.min() < int8_info.min
+            or edge_cell_shifts.max() > int8_info.max
+        ):
+            raise ValueError(
+                "Periodic image shift out of int8 range "
+                f"[{int8_info.min}, {int8_info.max}]: radius {cutoff} is too "
+                "large relative to the cell."
             )
+        data.integer_edge_shifts = torch.from_numpy(
+            edge_cell_shifts.astype(np.int8)
         ).to(device)
+
+        # Use the original, physical cell rather than cell_for_vesin.  The
+        # latter may contain artificial large vectors for mixed PBC.  This
+        # produces the same shifts as the previous NumPy calculation, while
+        # making the relationship explicit for later stress calculations.
+        data.edge_shifts = data.integer_edge_shifts.to(dtype=dtype) @ data.cell
 
         return data
 
@@ -546,7 +566,7 @@ def gather_deg(dataset):
 def gather_deg_dist(dataset):
     import torch.distributed as dist
     from hydragnn.utils.print.print_utils import iterate_tqdm
-    from hydragnn.utils.distributed import get_device
+    from hydragnn.distributed import get_device
 
     max_deg = 0
     for data in iterate_tqdm(dataset, 2, desc="Degree max"):
@@ -562,6 +582,60 @@ def gather_deg_dist(dataset):
     deg = deg.clone().detach().to(get_device())
     dist.all_reduce(deg, op=dist.ReduceOp.SUM)
     return deg.cpu().detach().numpy()
+
+
+def gather_hetero_deg(dataset, verbosity=2, comm=None):
+    """Return the PNA in-degree histogram of ``HeteroData`` samples as a list.
+
+    Each sample is flattened with ``to_homogeneous`` so that degrees are counted
+    across all edge types. Without ``comm``, a replicated ``dataset`` is split
+    into contiguous slices and reduced over the default process group. With an
+    MPI ``comm``, each rank counts every sample it holds and reduces over ``comm``.
+    """
+    import torch.distributed as dist
+    from hydragnn.utils.print.print_utils import iterate_tqdm
+
+    num_samples = len(dataset)
+    if comm is None and dist.is_initialized():
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        local_indices = range(
+            (num_samples * rank) // world_size,
+            (num_samples * (rank + 1)) // world_size,
+        )
+    else:
+        local_indices = range(num_samples)
+
+    def _degrees(idx):
+        data_h = dataset[idx].to_homogeneous(add_node_type=True, add_edge_type=True)
+        return degree(
+            data_h.edge_index[1], num_nodes=data_h.num_nodes, dtype=torch.long
+        )
+
+    def _all_reduce(tensor, op):
+        if comm is not None:
+            from mpi4py import MPI
+
+            mpi_op = MPI.MAX if op == "max" else MPI.SUM
+            return torch.from_numpy(comm.allreduce(tensor.numpy(), op=mpi_op))
+        if not dist.is_initialized():
+            return tensor
+        tensor = tensor.to(get_device())
+        torch_op = dist.ReduceOp.MAX if op == "max" else dist.ReduceOp.SUM
+        dist.all_reduce(tensor, op=torch_op)
+        return tensor.cpu()
+
+    max_deg = 0
+    for idx in iterate_tqdm(local_indices, verbosity, desc="HeteroPNA degree max"):
+        d = _degrees(idx)
+        if d.numel() > 0:
+            max_deg = max(max_deg, int(d.max()))
+    max_deg = int(_all_reduce(torch.tensor([max_deg]), "max"))
+
+    deg = torch.zeros(max_deg + 1, dtype=torch.long)
+    for idx in iterate_tqdm(local_indices, verbosity, desc="HeteroPNA degree bincount"):
+        deg += torch.bincount(_degrees(idx), minlength=deg.numel())
+    return _all_reduce(deg, "sum").tolist()
 
 
 def should_skip_self_loops(data_object, context=""):

@@ -37,7 +37,7 @@ from hydragnn.domain_losses.density_matrix import (
     idempotency_term,
     overlap_metric_term,
 )
-from hydragnn.models.Base import Base
+from hydragnn.models.base import Base
 
 from schur_trace_test import (
     WORKING_DTYPE,

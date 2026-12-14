@@ -28,7 +28,6 @@ import os
 import sys
 import json
 import argparse
-import shutil
 import glob
 import re
 
@@ -41,18 +40,19 @@ import torch.distributed as dist
 from mpi4py import MPI
 
 import hydragnn
-import hydragnn.utils.model as model_utils
-from hydragnn.utils.model.model import load_existing_model
-from hydragnn.utils.model import print_model
-from hydragnn.utils.distributed import get_device
-from hydragnn.utils.input_config_parsing.config_utils import update_config
-from hydragnn.utils.input_config_parsing import (
+import hydragnn.models.utils as model_utils
+from hydragnn.models.utils.model import load_existing_model
+from hydragnn.models.utils import print_model
+from hydragnn.distributed import get_device
+from hydragnn.config.config_utils import update_config
+from hydragnn.config import (
     edge_type_dims,
     get_variable_schema,
     save_config,
 )
 
-from hydragnn.utils.datasets.hdf5dataset import HDF5Dataset
+from hydragnn.data.hdf5dataset import HDF5Dataset
+from hydragnn.preprocess.graph_samples_checks_and_updates import gather_hetero_deg
 
 from ft_utils import EpochCSVWriter, evaluate_ft3, save_run_results
 
@@ -62,7 +62,6 @@ from opf_solution_utils import (
     NodeBatchAdapter,
     NodeTargetDatasetAdapter,
     OPFDomainLoss,
-    compute_pna_deg_for_hetero_dataset,
     validate_opf_variable_schema,
     info,
     resolve_node_target_type as _resolve_node_target_type,
@@ -371,7 +370,7 @@ if __name__ == "__main__":
     edge_dim = _resolve_edge_dim(config)
 
     # ── Distributed initialisation ─────────────────────────────────────────
-    hydragnn.utils.distributed.setup_ddp()
+    hydragnn.distributed.setup_ddp()
 
     # ── Log name ───────────────────────────────────────────────────────────
     ft_tag = f"{args.pretrained_model_name}_{args.finetune_regime}"
@@ -474,7 +473,7 @@ if __name__ == "__main__":
     arch_config = config["NeuralNetwork"]["Architecture"]
 
     if arch_config.get("mpnn_type") == "HeteroPNA" and not arch_config.get("pna_deg"):
-        pna_deg = compute_pna_deg_for_hetero_dataset(trainset, verbosity=2)
+        pna_deg = gather_hetero_deg(trainset)
         arch_config["pna_deg"] = pna_deg
         arch_config["max_neighbours"] = max(0, len(pna_deg) - 1)
 
@@ -544,7 +543,7 @@ if __name__ == "__main__":
     # Some FT3 configurations can leave a subset of parameters unused on a
     # given step, which can trigger DDP reduction errors when this flag is off.
     info("[FT] DDP find_unused_parameters=" f"{args.ddp_find_unused_parameters}")
-    model, optimizer = hydragnn.utils.distributed.distributed_model_wrapper(
+    model, optimizer = hydragnn.distributed.distributed_model_wrapper(
         model,
         optimizer,
         config["Verbosity"]["level"],

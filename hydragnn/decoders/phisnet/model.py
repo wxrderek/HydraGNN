@@ -24,7 +24,7 @@ from torch.nn import Linear, Module, ModuleList
 from hydragnn.decoders.schur.losses import elementwise_residual
 from hydragnn.decoders.schur.model import dense_from_padded_target, trace_normalize
 from hydragnn.models.PhiSNetStack import PhiSNetStack
-from hydragnn.utils.model.phisnet.layers import (
+from hydragnn.models.backends.phisnet.layers import (
     PairMixing,
     ResidualStack,
     SphericalLinear,

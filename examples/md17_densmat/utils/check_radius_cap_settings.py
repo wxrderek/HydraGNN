@@ -22,7 +22,7 @@ import numpy as np
 import torch
 from torch_geometric.data import Data
 from torch_geometric.transforms import RadiusGraph
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+from hydragnn.data.pickledataset import SimplePickleDataset
 
 DATASETS = {
     'MD17 ethanol': '/work/xw262/md17/MD17ethanol_pbe_def2svp_delta_uptr_overlap.pickle',

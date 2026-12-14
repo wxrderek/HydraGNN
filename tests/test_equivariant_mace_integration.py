@@ -16,12 +16,14 @@ import torch
 from e3nn import o3
 from torch_geometric.data import Data
 
-from hydragnn.globalAtt.equivariant_local_global import EquivariantLocalGlobalConv
+from hydragnn.models.attention.equivariant_local_global import (
+    EquivariantLocalGlobalConv,
+)
 from hydragnn.models.create import create_model
-from hydragnn.utils.input_config_parsing.config_utils import (
+from hydragnn.config.config_utils import (
     validate_equivariant_transformer_config,
 )
-from hydragnn.utils.model import update_multibranch_heads
+from hydragnn.models.utils import update_multibranch_heads
 
 
 def _create_model(**overrides):
@@ -107,6 +109,45 @@ def test_mace_equivariant_transformer_forward_backward_and_se3():
         parameter.grad is not None
         for parameter in model.graph_convs[0].global_layer.parameters()
     )
+
+
+@pytest.mark.parametrize("global_attn_engine", [None, "EquivariantTransformer"])
+def test_mace_conv_checkpointing_matches_plain_forward_and_backward(
+    global_attn_engine,
+):
+    torch.manual_seed(7)
+    plain = _create_model(global_attn_engine=global_attn_engine)
+    checkpointed = copy.deepcopy(plain)
+    checkpointed.enable_conv_checkpointing()
+    positions = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.2, 0.0], [-0.1, 0.8, 0.3]])
+
+    # Several steps, so TorchScript's profiling executor moves past its warm-up runs.
+    for _ in range(3):
+        plain.zero_grad()
+        checkpointed.zero_grad()
+        plain_out = plain(_data(positions))[0]
+        checkpointed_out = checkpointed(_data(positions))[0]
+        torch.testing.assert_close(checkpointed_out, plain_out)
+
+        plain_out.square().sum().backward()
+        checkpointed_out.square().sum().backward()
+        for p, c in zip(plain.parameters(), checkpointed.parameters()):
+            if p.grad is None:
+                assert c.grad is None
+            else:
+                torch.testing.assert_close(c.grad, p.grad)
+
+
+def test_mace_initial_bias_sets_summed_graph_prediction():
+    model = _create_model(global_attn_engine=None, initial_bias=0.3).eval()
+    with torch.no_grad():
+        for decoder in model.multihead_decoders:
+            for head in decoder.heads_NN:
+                for branch in head.values():
+                    branch[-1].weight.zero_()
+        output = model(_data(torch.randn(3, 3)))[0]
+
+    torch.testing.assert_close(output, torch.full_like(output, 0.3))
 
 
 @pytest.mark.parametrize("coupling_mode", ["parallel", "sequential"])

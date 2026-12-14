@@ -10,8 +10,8 @@ import logging
 import torch
 from torch import nn
 
-from .Base import Base
-from hydragnn.utils.model.phisnet.layers import (
+from .base import Base
+from hydragnn.models.backends.phisnet.layers import (
     BOHR_IN_ANGSTROM,
     MAX_SUPPORTED_DEGREE,
     ClebschGordan,

@@ -8,71 +8,76 @@
 #                                                                            #
 # SPDX-License-Identifier: BSD-3-Clause                                      #
 ##############################################################################
-
-from tqdm import tqdm
-import numpy as np
-import inspect
-import torch
-
-from hydragnn.postprocess.postprocess import output_denormalize
-from hydragnn.postprocess.visualizer import Visualizer
-from hydragnn.utils.print.print_utils import print_distributed, iterate_tqdm
-from hydragnn.utils.profiling_and_tracing.time_utils import Timer
-from hydragnn.utils.profiling_and_tracing.profile import Profiler
-from hydragnn.utils.distributed import (
-    get_device,
-    check_remaining,
-    synchronize_local_sgd_parameters,
-)
-from hydragnn.utils.model.model import Checkpoint, EarlyStopping
-from hydragnn.globalAtt.gps import redraw_performer_projections
-from hydragnn.utils.input_config_parsing.variable_schema import parse_variable_schema
-from hydragnn.loss_reporting import (
-    accumulate_loss_report,
-    configure_supervised_components,
-    finalize_loss_report,
-    format_loss_report,
-    reset_loss_report,
-)
+"""Top-level driver that runs the epoch loop, checkpointing, and plotting."""
 
 import os
-import logging
+import time
 
-from torch.profiler import record_function
-
-from hydragnn.utils.distributed import get_comm_size_and_rank, print_peak_memory
-import torch.distributed as dist
-import pickle
+import torch
 
 import hydragnn.utils.profiling_and_tracing.tracer as tr
-import time
-from mpi4py import MPI
-from contextlib import nullcontext
+from hydragnn.config.variable_schema import parse_variable_schema
+from hydragnn.distributed import (
+    check_remaining,
+    get_comm_size_and_rank,
+    get_device,
+    synchronize_local_sgd_parameters,
+)
+from hydragnn.loss_reporting import configure_supervised_components, format_loss_report
+from hydragnn.models.utils.model import (
+    Checkpoint,
+    EarlyStopping,
+    checkpoint_metadata,
+)
+from hydragnn.postprocess.visualizer import Visualizer
+from hydragnn.train.loops import test, train, validate
+from hydragnn.train.precision import resolve_precision
+from hydragnn.train.reduction import reduce_values_ranks
+from hydragnn.utils.print.print_utils import iterate_tqdm, print_distributed
+from hydragnn.utils.profiling_and_tracing.profile import Profiler
+from hydragnn.utils.profiling_and_tracing.time_utils import Timer
 
-try:
-    from torch.amp import GradScaler
-except (ImportError, ModuleNotFoundError):
-    GradScaler = None
 
-PRECISION_MAP = {
-    # Keep optimizer/master parameters in FP32 for BF16 runs and use autocast for compute.
-    # This avoids backend-specific optimizer paths that require FP32 parameters.
-    "bf16": {"param_dtype": torch.float32, "autocast_dtype": torch.bfloat16},
-    "fp32": {"param_dtype": torch.float32, "autocast_dtype": None},
-    "fp64": {"param_dtype": torch.float64, "autocast_dtype": None},
-}
+def _format_lrs(lrs):
+    if len(lrs) == 1:
+        return f"{lrs[0]:.8f}"
+    return "[" + ", ".join(f"{lr:.8f}" for lr in lrs) + "]"
 
 
+_PER_BATCH_SCHEDULERS = (
+    torch.optim.lr_scheduler.OneCycleLR,
+    torch.optim.lr_scheduler.CyclicLR,
+)
 
-def _loss_data_kwargs(model, data):
-    """pass the batch to model.module.loss only when that loss method takes a data argument"""
-    # the composite loss terms (hydragnn/domain_losses/composite.py) need batch fields. The
-    # signature is checked rather than the loss_accepts_data attribute, because wrappers that
-    # delegate attributes to an inner Base model (e.g. the OPF example) would inherit the
-    # attribute without accepting the argument; every other model keeps its old call pattern
-    if "data" in inspect.signature(model.module.loss).parameters:
-        return {"data": data}
-    return {}
+
+def _scheduler_steps_per_batch(scheduler, config):
+    """Return True if ``scheduler`` should be stepped after every optimizer step.
+
+    Controlled by ``Training.Optimizer.scheduler_interval`` ("epoch" or
+    "batch"). When unset, OneCycleLR/CyclicLR and schedulers exposing
+    ``step_per_batch = True`` are stepped per batch; all others per epoch.
+    """
+    if scheduler is None:
+        return False
+    optimizer_config = config.get("Training", {}).get("Optimizer", {}) or {}
+    interval = optimizer_config.get("scheduler_interval")
+    if interval is not None:
+        interval = str(interval).lower()
+        if interval not in ("epoch", "batch"):
+            raise ValueError(
+                f"Training.Optimizer.scheduler_interval must be 'epoch' or 'batch', got {interval!r}"
+            )
+        if interval == "batch" and isinstance(
+            scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau
+        ):
+            raise ValueError(
+                "ReduceLROnPlateau needs the validation loss and cannot be stepped per batch"
+            )
+        return interval == "batch"
+    if getattr(scheduler, "step_per_batch", False):
+        return True
+    return isinstance(scheduler, _PER_BATCH_SCHEDULERS)
+
 
 def _print_named_task_losses(verbosity, task_names, losses_by_split):
     """Print each task loss with its name and a consistent split format."""
@@ -82,188 +87,6 @@ def _print_named_task_losses(verbosity, task_names, losses_by_split):
             for split_name, losses in losses_by_split.items()
         ]
         print_distributed(verbosity, f"{task_name} " + ", ".join(fields))
-
-
-def resolve_precision(precision: str):
-    """Normalize precision string and return parameter/autocast dtypes."""
-
-    if precision is None:
-        precision = "fp32"
-    prec = str(precision).lower()
-    aliases = {
-        "bfloat16": "bf16",
-        "float32": "fp32",
-        "float": "fp32",
-        "float64": "fp64",
-        "double": "fp64",
-    }
-    prec = aliases.get(prec, prec)
-    if prec not in PRECISION_MAP:
-        raise ValueError(
-            f"Unsupported precision {precision}. Choose from {list(PRECISION_MAP.keys())}."
-        )
-    info = PRECISION_MAP[prec]
-    return prec, info["param_dtype"], info["autocast_dtype"]
-
-
-def move_batch_to_device(data, param_dtype):
-    device = get_device()
-
-    if isinstance(data, torch.Tensor):
-        return data.to(device=device, dtype=param_dtype)
-    else:
-        data = data.to(device)
-        if hasattr(data, "stores"):
-            for store in data.stores:
-                for key, value in store.items():
-                    if isinstance(value, torch.Tensor):
-                        value = value.to(device=device)
-                        if torch.is_floating_point(value):
-                            value = value.to(dtype=param_dtype)
-                        store[key] = value
-        else:
-            for key, value in data.items():
-                if isinstance(value, torch.Tensor):
-                    value = value.to(device=device)
-                    if torch.is_floating_point(value):
-                        value = value.to(dtype=param_dtype)
-                    data[key] = value
-
-    return data
-
-
-def get_autocast_and_scaler(precision):
-    precision, _, autocast_dtype = resolve_precision(precision)
-
-    if precision == "bf16":
-        device_type = str(get_device())
-        cpu_bf16 = bool(getattr(torch.backends.cpu, "has_bf16", False))
-        use_bf16 = (
-            torch.cuda.is_available() and torch.cuda.get_device_properties(0).major >= 7
-        ) or (hasattr(torch, "xpu") and torch.xpu.is_available())
-        use_bf16 = use_bf16 or (device_type == "cpu" and cpu_bf16)
-        if not use_bf16:
-            print(
-                f"Requested bf16 but unsupported on {device_type}; falling back to full precision."
-            )
-
-        autocast = (
-            torch.autocast(device_type=device_type, dtype=autocast_dtype)
-            if use_bf16
-            else nullcontext()
-        )
-        return autocast, None
-
-    return nullcontext(), None
-
-
-def _first_float_tensor_dtype(obj):
-    if torch.is_tensor(obj):
-        return obj.dtype if torch.is_floating_point(obj) else None
-
-    if isinstance(obj, dict):
-        values = obj.values()
-    elif hasattr(obj, "items"):
-        values = (value for _, value in obj.items())
-    else:
-        values = []
-
-    for value in values:
-        dtype = _first_float_tensor_dtype(value)
-        if dtype is not None:
-            return dtype
-
-    return None
-
-
-def _first_optimizer_state_dtype(optimizer):
-    if optimizer is None:
-        return None
-
-    if hasattr(optimizer, "optimizer1") and hasattr(optimizer, "optimizer2"):
-        for subopt in (optimizer.optimizer1, optimizer.optimizer2):
-            dtype = _first_optimizer_state_dtype(subopt)
-            if dtype is not None:
-                return dtype
-        return None
-
-    for state in optimizer.state.values():
-        for value in state.values():
-            if torch.is_tensor(value) and torch.is_floating_point(value):
-                return value.dtype
-
-    return None
-
-
-def _is_fsdp2_enabled():
-    return (
-        bool(int(os.getenv("HYDRAGNN_USE_FSDP", "0")))
-        and int(os.getenv("HYDRAGNN_FSDP_VERSION", "1")) == 2
-    )
-
-
-def _set_reshard_after_backward(model, enabled):
-    setter = getattr(model, "set_reshard_after_backward", None)
-    if callable(setter):
-        setter(enabled)
-        return True
-
-    wrapped = getattr(model, "module", None)
-    setter = getattr(wrapped, "set_reshard_after_backward", None)
-    if callable(setter):
-        setter(enabled)
-        return True
-
-    return False
-
-
-def _verify_fsdp2_sharding(model, phase):
-    """Assert that FSDP2 parameters or gradients use sharded DTensors."""
-    from torch.distributed.tensor import DTensor, Shard
-
-    tensors = []
-    unsharded = []
-    for name, parameter in model.named_parameters():
-        tensor = parameter if phase == "parameters" else parameter.grad
-        if tensor is None:
-            continue
-        tensors.append(tensor)
-        if not isinstance(tensor, DTensor) or not any(
-            isinstance(placement, Shard) for placement in tensor.placements
-        ):
-            unsharded.append(name)
-
-    if not tensors:
-        raise RuntimeError(f"FSDP2 sharding verification found no {phase}")
-    if unsharded:
-        names = ", ".join(unsharded[:5])
-        raise RuntimeError(
-            f"FSDP2 sharding verification found unsharded {phase}: {names}"
-        )
-
-    global_numel = sum(tensor.numel() for tensor in tensors)
-    local_numel = sum(tensor.to_local().numel() for tensor in tensors)
-    if dist.get_world_size() > 1 and local_numel >= global_numel:
-        raise RuntimeError(
-            f"FSDP2 {phase} were not partitioned: "
-            f"local_numel={local_numel}, global_numel={global_numel}"
-        )
-    if dist.get_rank() == 0:
-        print(
-            f"[fsdp2-sharding] phase={phase} tensors={len(tensors)} "
-            f"local_numel={local_numel} global_numel={global_numel} "
-            "placement=Shard(0)"
-        )
-
-
-def get_nbatch(loader):
-    """Calculate the number of batches produced by a loader."""
-    nbatch = len(loader)
-
-    if os.getenv("HYDRAGNN_MAX_NUM_BATCH") is not None:
-        nbatch = min(nbatch, int(os.environ["HYDRAGNN_MAX_NUM_BATCH"]))
-
-    return nbatch
 
 
 def train_validate_test(
@@ -286,6 +109,7 @@ def train_validate_test(
     precision="fp32",
 ):
     variable_schema = parse_variable_schema(config["Variables"])
+    metadata = checkpoint_metadata(config, train_loader)
     config = config["NeuralNetwork"]
     num_epoch = config["Training"]["num_epoch"]
     EarlyStop = (
@@ -332,6 +156,9 @@ def train_validate_test(
     task_loss_test = torch.zeros((num_epoch, num_tasks), device=device)
     task_loss_val = torch.zeros((num_epoch, num_tasks), device=device)
 
+    # Plain floats: no host-device copies, and the pickle loads without CUDA.
+    # Each entry holds the learning rate of every optimizer parameter group.
+    lr_history = [None] * num_epoch
     # preparing for results visualization
     ## collecting node feature
     if create_plots:
@@ -362,6 +189,7 @@ def train_validate_test(
             verbosity,
             compute_grad_energy=compute_grad_energy,
             num_tasks=num_tasks,
+            precision=precision,
         )
 
         visualizer.create_scatter_plots(
@@ -384,12 +212,14 @@ def train_validate_test(
         checkpoint = Checkpoint(
             name=model_with_config_name,
             use_deepspeed=use_deepspeed,
+            metadata=metadata,
         )
         if "checkpoint_warmup" in config["Training"]:
             checkpoint = Checkpoint(
                 name=model_with_config_name,
                 warmup=config["Training"]["checkpoint_warmup"],
                 use_deepspeed=use_deepspeed,
+                metadata=metadata,
             )
 
     ## inference only
@@ -427,6 +257,7 @@ def train_validate_test(
     timer.start()
 
     epoch_start = config["Training"].get("epoch_start", 0)
+    scheduler_per_batch = _scheduler_steps_per_batch(scheduler, config)
     for epoch in range(epoch_start, num_epoch):
         os.environ["HYDRAGNN_EPOCH"] = str(epoch)
         ## timer per epoch
@@ -461,6 +292,7 @@ def train_validate_test(
                 performer_redraw_interval=config["Training"].get(
                     "global_attn_redraw_interval", 1000
                 ),
+                scheduler=scheduler if scheduler_per_batch else None,
             )
             train_loss_report = dict(model.module.last_epoch_loss_report)
             tr.stop("train")
@@ -503,11 +335,34 @@ def train_validate_test(
             precision=precision,
         )
         test_loss_report = dict(model.module.last_epoch_loss_report)
-        scheduler.step(val_loss)
+        # LR used during this epoch (latest value for per-batch schedulers),
+        # captured before an epoch-level scheduler updates it.
+        current_lrs = [float(group["lr"]) for group in optimizer.param_groups]
+
+        # Per-batch schedulers were already stepped inside train(). Epoch-based
+        # torch schedulers (StepLR, CosineAnnealingLR, ...) take no metric;
+        # ReduceLROnPlateau and custom schedulers keep step(val_loss).
+        if scheduler is None or scheduler_per_batch:
+            pass
+        elif isinstance(
+            scheduler, torch.optim.lr_scheduler.LRScheduler
+        ) and not isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+            scheduler.step()
+        else:
+            scheduler.step(val_loss)
+
         if writer is not None:
             writer.add_scalar("train error", train_loss, epoch)
             writer.add_scalar("validate error", val_loss, epoch)
             writer.add_scalar("test error", test_loss, epoch)
+            if len(current_lrs) == 1:
+                writer.add_scalar("learning rate", current_lrs[0], epoch)
+            else:
+                writer.add_scalars(
+                    "learning rate",
+                    {f"group_{i}": lr for i, lr in enumerate(current_lrs)},
+                    epoch,
+                )
             for ivar, task_name in enumerate(task_names):
                 writer.add_scalar(
                     "train error of " + task_name, train_taskserr[ivar], epoch
@@ -515,7 +370,7 @@ def train_validate_test(
         print_distributed(
             verbosity,
             f"Epoch: {epoch:02d}, Train Loss: {train_loss:.8f}, Val Loss: {val_loss:.8f}, "
-            f"Test Loss: {test_loss:.8f}",
+            f"Test Loss: {test_loss:.8f}, LR: {_format_lrs(current_lrs)}",
         )
         _print_named_task_losses(
             verbosity,
@@ -541,6 +396,7 @@ def train_validate_test(
         task_loss_train[epoch, :] = train_taskserr
         task_loss_val[epoch, :] = val_taskserr
         task_loss_test[epoch, :] = test_taskserr
+        lr_history[epoch] = current_lrs
 
         ###tracking the solution evolving with training
         if plot_hist_solution and not skip_prediction_plots:
@@ -624,666 +480,5 @@ def train_validate_test(
             task_loss_test,
             task_weights,
             output_names,
+            lr_history=lr_history,
         )
-
-
-def get_head_indices(model, data):
-    """In data.y (the true value here), all feature variables for a mini-batch are concatenated together as a large list.
-    To calculate loss function, we need to know true value for each feature in every head.
-    This function is to get the feature/head index/location in the large list."""
-    if all(ele == "graph" for ele in model.module.head_type):
-        return get_head_indices_graph(model, data)
-    else:
-        return get_head_indices_node_or_mixed(model, data)
-
-
-def get_head_indices_graph(model, data):
-    """this is for cases when outputs are all at graph level"""
-    # total length
-    nsize = data.y.shape[0]
-    # feature index for all heads
-    head_index = [None] * model.module.num_heads
-    if model.module.num_heads == 1:
-        head_index[0] = torch.arange(nsize)
-        return head_index
-    # dimensions of all heads
-    head_dims = model.module.head_dims
-    head_dimsum = sum(head_dims)
-
-    batch_size = data.batch.max() + 1
-    for ihead in range(model.module.num_heads):
-        head_each = torch.arange(head_dims[ihead])
-        head_ind_temporary = head_each.repeat(batch_size)
-        head_shift_temporary = sum(head_dims[:ihead]) + torch.repeat_interleave(
-            torch.arange(batch_size) * head_dimsum, head_dims[ihead]
-        )
-        head_index[ihead] = head_ind_temporary + head_shift_temporary
-    return head_index
-
-
-def get_head_indices_node_or_mixed(model, data):
-    """this is for cases when outputs are node level or mixed graph-node level"""
-    batch_size = data.batch.max() + 1
-    y_loc = data.y_loc
-    # head size for each sample
-    total_size = y_loc[:, -1]
-    # feature index for all heads
-    head_index = [None] * model.module.num_heads
-    if model.module.num_heads == 1:
-        head_index[0] = torch.arange(data.y.shape[0])
-        return head_index
-    # intermediate work list
-    head_ind_temporary = [None] * batch_size
-    # track the start loc of each sample
-    sample_start = torch.cumsum(total_size, dim=0) - total_size
-    sample_start = sample_start.view(-1, 1)
-    # shape (batch_size, model.module.num_heads), start and end of each head for each sample
-    start_index = sample_start + y_loc[:, :-1]
-    end_index = sample_start + y_loc[:, 1:]
-
-    # a large index tensor pool for all element in data.y
-    index_range = torch.arange(0, end_index[-1, -1], device=y_loc.device)
-    for ihead in range(model.module.num_heads):
-        for isample in range(batch_size):
-            head_ind_temporary[isample] = index_range[
-                start_index[isample, ihead] : end_index[isample, ihead]
-            ]
-        head_index[ihead] = torch.cat(head_ind_temporary, dim=0)
-
-    return head_index
-
-
-@torch.no_grad()
-def reduce_values_ranks_dist(local_tensor):
-    if dist.get_world_size() > 1:
-        dist.all_reduce(local_tensor, op=dist.ReduceOp.SUM)
-        local_tensor = local_tensor / dist.get_world_size()
-    return local_tensor
-
-
-@torch.no_grad()
-def reduce_values_ranks_mpi(local_tensor):
-    if dist.get_world_size() > 1:
-        from mpi4py import MPI
-
-        local_tensor = MPI.COMM_WORLD.allreduce(
-            local_tensor.detach().cpu().numpy(), op=MPI.SUM
-        )
-        local_tensor = torch.tensor(local_tensor) / dist.get_world_size()
-    return local_tensor
-
-
-def reduce_values_ranks(local_tensor):
-    backend = os.getenv("HYDRAGNN_AGGR_BACKEND", "torch")
-    if backend == "mpi":
-        return reduce_values_ranks_mpi(local_tensor)
-    else:
-        return reduce_values_ranks_dist(local_tensor)
-
-
-@torch.no_grad()
-def gather_tensor_ranks(head_values):
-    if dist.get_world_size() > 1:
-        head_values = head_values.to(get_device())
-        size_local = torch.tensor(
-            [head_values.shape[0]], dtype=torch.int64, device=head_values.device
-        )
-        size_all = [torch.ones_like(size_local) for _ in range(dist.get_world_size())]
-        dist.all_gather(size_all, size_local)
-        size_all = torch.cat(size_all, 0)
-        max_size = size_all.max()
-
-        padded = torch.empty(
-            max_size,
-            *head_values.shape[1:],
-            dtype=head_values.dtype,
-            device=head_values.device,
-        )
-        padded[: head_values.shape[0]] = head_values
-
-        tensor_list = [torch.ones_like(padded) for _ in range(dist.get_world_size())]
-        dist.all_gather(tensor_list, padded)
-        tensor_list = torch.cat(tensor_list, 0)
-
-        head_values = torch.zeros(
-            size_all.sum(),
-            *head_values.shape[1:],
-            dtype=head_values.dtype,
-            device=head_values.device,
-        )
-        for i, size in enumerate(size_all):
-            start_idx = i * max_size
-            end_idx = start_idx + size.item()
-            if end_idx > start_idx:
-                head_values[size_all[:i].sum() : size_all[:i].sum() + size.item()] = (
-                    tensor_list[start_idx:end_idx]
-                )
-
-    return head_values
-
-
-def train(
-    loader,
-    model,
-    opt,
-    verbosity,
-    num_tasks=None,
-    profiler=None,
-    use_deepspeed=False,
-    compute_grad_energy=False,
-    precision="fp32",
-    epoch=None,
-    performer_redraw_interval=1000,
-):
-    if profiler is None:
-        profiler = Profiler()
-
-    precision, param_dtype, _ = resolve_precision(precision)
-    autocast_context, scaler = get_autocast_and_scaler(precision)
-
-    total_error = torch.tensor(0.0, device=get_device())
-    tasks_error = torch.zeros(num_tasks, device=get_device())
-    num_samples_local = 0
-    model.train()
-    reset_loss_report(model.module)
-
-    rank0 = (not dist.is_initialized()) or dist.get_rank() == 0
-    model_param_dtype = None
-    for parameter in model.parameters():
-        model_param_dtype = parameter.dtype
-        break
-    if rank0:
-        print(
-            f"[precision-diagnostic] requested={precision} model_param_dtype={model_param_dtype}"
-        )
-    batch_dtype_logged = False
-    optimizer_state_dtype_logged = False
-
-    use_ddstore = (
-        hasattr(loader.dataset, "ddstore")
-        and hasattr(loader.dataset.ddstore, "epoch_begin")
-        and bool(int(os.getenv("HYDRAGNN_USE_ddstore", "0")))
-    )
-    fsdp2_force_workaround = compute_grad_energy and _is_fsdp2_enabled()
-    fsdp2_workaround_available = True
-    verify_fsdp2_sharding = bool(int(os.getenv("HYDRAGNN_VERIFY_FSDP2_SHARDING", "0")))
-    if verify_fsdp2_sharding:
-        if not _is_fsdp2_enabled():
-            raise ValueError(
-                "HYDRAGNN_VERIFY_FSDP2_SHARDING requires FSDP2 to be enabled"
-            )
-        _verify_fsdp2_sharding(model, "parameters")
-
-    local_nbatch = get_nbatch(loader)
-    nbatch = MPI.COMM_WORLD.allreduce(local_nbatch, op=MPI.MIN)
-    syncopt = {"cudasync": False}
-    ## 0: default (no detailed tracing), 1: sync tracing
-    trace_level = int(os.getenv("HYDRAGNN_TRACE_LEVEL", "0"))
-
-    # Optional guards on the optimizer step against NaN parameters
-    clip_grad_norm = float(os.getenv("HYDRAGNN_CLIP_GRAD_NORM", "0.0"))
-    skip_nonfinite_step = bool(int(os.getenv("HYDRAGNN_SKIP_NONFINITE_STEP", "0")))
-    # Report the gradient norm every this many batches even when it is finite. Whether the
-    # norm creeps up over epochs or jumps in a single step is what separates a slow blow-up
-    # from one bad batch, and that is invisible in the loss.
-    grad_norm_stride = int(os.getenv("HYDRAGNN_GRAD_NORM_STRIDE", "0"))
-    if trace_level > 0:
-        syncopt = {"cudasync": True}
-    tr.start("dataload", **syncopt)
-    if use_ddstore:
-        tr.start("epoch_begin")
-        loader.dataset.ddstore.epoch_begin()
-        tr.stop("epoch_begin")
-    for ibatch, data in iterate_tqdm(
-        enumerate(loader), verbosity, desc="Train", total=nbatch
-    ):
-        if ibatch >= nbatch:
-            break
-        if use_ddstore:
-            tr.start("epoch_end")
-            loader.dataset.ddstore.epoch_end()
-            tr.stop("epoch_end")
-        if trace_level > 0:
-            tr.start("dataload_sync", **syncopt)
-            MPI.COMM_WORLD.Barrier()
-            tr.stop("dataload_sync")
-        tr.stop("dataload", **syncopt)
-        tr.start("zero_grad")
-        with record_function("zero_grad"):
-            if use_deepspeed:
-                pass
-            else:
-                opt.zero_grad()
-        tr.stop("zero_grad")
-        tr.start("get_head_indices")
-        if not compute_grad_energy:
-            with record_function("get_head_indices"):
-                head_index = get_head_indices(model, data)
-        tr.stop("get_head_indices")
-        tr.start("forward", **syncopt)
-        with record_function("forward"):
-            # Advance Performer redraw schedules once per training batch. Keep
-            # this outside model.forward(), which may be replayed by activation
-            # checkpointing and would otherwise advance the schedule twice.
-            redraw_performer_projections(model, performer_redraw_interval)
-            if trace_level > 0:
-                tr.start("h2d", **syncopt)
-            data = move_batch_to_device(data, param_dtype)
-            if rank0 and not batch_dtype_logged:
-                batch_float_dtype = _first_float_tensor_dtype(data)
-                print(
-                    f"[precision-diagnostic] first_batch_float_dtype={batch_float_dtype}"
-                )
-                batch_dtype_logged = True
-            if trace_level > 0:
-                tr.stop("h2d", **syncopt)
-            if compute_grad_energy:  # for force and energy prediction
-                data.pos.requires_grad = True
-                if fsdp2_force_workaround and fsdp2_workaround_available:
-                    fsdp2_workaround_available = _set_reshard_after_backward(
-                        model, False
-                    )
-                # Perform forward pass and backward pass under autocast
-                with autocast_context:
-                    pred = model(data)
-                    loss, tasks_loss = model.module.energy_force_loss(pred, data)
-            else:
-                # Perform forward pass and backward pass under autocast
-                with autocast_context:
-                    pred = model(data)
-                    mask = getattr(data, 'y_mask', None)
-                    mask_loc = getattr(data, 'y_mask_loc', None)
-                    # QMugs density_matrix_dim has shape (batch_size,) after batching
-                    target_dim = getattr(data, 'density_matrix_dim', None)
-                    loss, tasks_loss = model.module.loss(
-                        pred,
-                        data.y,
-                        head_index=head_index,
-                        mask=mask,
-                        mask_loc=mask_loc,
-                        target_dim=target_dim,
-                        **_loss_data_kwargs(model, data),
-                    )
-            if trace_level > 0:
-                tr.start("forward_sync", **syncopt)
-                MPI.COMM_WORLD.Barrier()
-                tr.stop("forward_sync")
-        tr.stop("forward", **syncopt)
-        tr.start("backward", **syncopt)
-        with record_function("backward"):
-            if fsdp2_force_workaround and fsdp2_workaround_available:
-                _set_reshard_after_backward(model, True)
-            if verify_fsdp2_sharding and ibatch == 0:
-                _verify_fsdp2_sharding(model, "gradients")
-            if use_deepspeed:
-                model.backward(loss)
-            else:
-                if scaler is not None:
-                    scaler.scale(loss).backward()
-                else:
-                    loss.backward()
-            if fsdp2_force_workaround and fsdp2_workaround_available:
-                _set_reshard_after_backward(model, True)
-            if trace_level > 0:
-                tr.start("backward_sync", **syncopt)
-                MPI.COMM_WORLD.Barrier()
-                tr.stop("backward_sync")
-        tr.stop("backward", **syncopt)
-        tr.start("opt_step", **syncopt)
-        # print_peak_memory(verbosity, "Max memory allocated before optimizer step")
-        skip_step = False
-
-        if (
-            clip_grad_norm > 0.0 or skip_nonfinite_step or grad_norm_stride > 0
-        ) and not use_deepspeed:
-            if scaler is not None:
-                scaler.unscale_(opt)
-
-            # max_norm = inf returns the total gradient norm without rescaling anything
-            max_norm = clip_grad_norm if clip_grad_norm > 0.0 else float("inf")
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
-            if grad_norm_stride > 0 and ibatch % grad_norm_stride == 0:
-                logging.info(
-                    "gradient norm at epoch %s batch %d rank %d: grad_norm=%.6e loss=%.6e",
-                    epoch,
-                    ibatch,
-                    dist.get_rank() if dist.is_initialized() else 0,
-                    float(grad_norm),
-                    float(loss),
-                )
-            if skip_nonfinite_step and not bool(torch.isfinite(grad_norm)):
-                skip_step = True
-
-            # every rank has to reach the same verdict or their parameters diverge
-            skip_step = bool(MPI.COMM_WORLD.allreduce(int(skip_step), op=MPI.MAX))
-            if skip_step:
-                logging.warning(
-                    "non-finite gradient at epoch %s batch %d rank %d: grad_norm=%s loss=%s; "
-                    "skipping the optimizer step. Conformers in this batch: %s",
-                    epoch,
-                    ibatch,
-                    dist.get_rank() if dist.is_initialized() else 0,
-                    float(grad_norm),
-                    float(loss),
-                    getattr(data, "chembl_id", "unknown"),
-                )
-                opt.zero_grad()
-
-                if scaler is not None:
-                    scaler.update()
-        if not skip_step:
-            if use_deepspeed:
-                model.step()
-            elif scaler is not None:
-                scaler.step(opt)
-                scaler.update()
-            else:
-                opt.step()
-        if rank0 and not optimizer_state_dtype_logged:
-            optimizer_state_dtype = _first_optimizer_state_dtype(opt)
-            print(
-                f"[precision-diagnostic] first_optimizer_state_float_dtype={optimizer_state_dtype}"
-            )
-            optimizer_state_dtype_logged = True
-        print_peak_memory(verbosity, "Max memory allocated after optimizer step")
-        tr.stop("opt_step", **syncopt)
-        profiler.step()
-        with torch.no_grad():
-            total_error += loss * data.num_graphs
-            num_samples_local += data.num_graphs
-            for itask in range(len(tasks_loss)):
-                tasks_error[itask] += tasks_loss[itask] * data.num_graphs
-            accumulate_loss_report(model.module, data.num_graphs)
-        if ibatch < (nbatch - 1):
-            tr.start("dataload", **syncopt)
-        if use_ddstore:
-            if ibatch < (nbatch - 1):
-                tr.start("epoch_begin")
-            loader.dataset.ddstore.epoch_begin()
-            if ibatch < (nbatch - 1):
-                tr.stop("epoch_begin")
-    if use_ddstore:
-        loader.dataset.ddstore.epoch_end()
-
-    train_error = total_error / num_samples_local
-    tasks_error = tasks_error / num_samples_local
-
-    train_error = reduce_values_ranks(train_error)
-    tasks_error = reduce_values_ranks(tasks_error)
-    finalize_loss_report(model.module, get_device())
-
-    return train_error, tasks_error
-
-
-@torch.no_grad()
-def validate(
-    loader,
-    model,
-    verbosity,
-    num_tasks=None,
-    reduce_ranks=True,
-    compute_grad_energy=False,
-    precision="fp32",
-):
-    precision, param_dtype, _ = resolve_precision(precision)
-    autocast_context, scaler = get_autocast_and_scaler(precision)
-
-    total_error = torch.tensor(0.0, device=get_device())
-    tasks_error = torch.zeros(num_tasks, device=get_device())
-    num_samples_local = 0
-    model.eval()
-    reset_loss_report(model.module)
-    use_ddstore = (
-        hasattr(loader.dataset, "ddstore")
-        and hasattr(loader.dataset.ddstore, "epoch_begin")
-        and bool(int(os.getenv("HYDRAGNN_USE_ddstore", "0")))
-    )
-    local_nbatch = get_nbatch(loader)
-    nbatch = MPI.COMM_WORLD.allreduce(local_nbatch, op=MPI.MIN)
-
-    if use_ddstore:
-        loader.dataset.ddstore.epoch_begin()
-    for ibatch, data in iterate_tqdm(
-        enumerate(loader), verbosity, desc="Validate", total=nbatch
-    ):
-        if ibatch >= nbatch:
-            break
-        if use_ddstore:
-            loader.dataset.ddstore.epoch_end()
-        data = move_batch_to_device(data, param_dtype)
-        if compute_grad_energy:  # for force and energy prediction
-            with torch.enable_grad():
-                data.pos.requires_grad = True
-                with autocast_context:
-                    pred = model(data)
-                    error, tasks_loss = model.module.energy_force_loss(
-                        pred, data, create_graph=False
-                    )
-        else:
-            with autocast_context:
-                head_index = get_head_indices(model, data)
-                pred = model(data)
-                mask = getattr(data, 'y_mask', None)
-                mask_loc = getattr(data, 'y_mask_loc', None)
-                # QMugs density_matrix_dim has shape (batch_size,) after batching
-                target_dim = getattr(data, 'density_matrix_dim', None)
-                error, tasks_loss = model.module.loss(
-                    pred,
-                    data.y,
-                    head_index=head_index,
-                    mask=mask,
-                    mask_loc=mask_loc,
-                    target_dim=target_dim,
-                    **_loss_data_kwargs(model, data),
-                )
-        error = error.detach()
-        if torch.is_tensor(tasks_loss):
-            tasks_loss = tasks_loss.detach()
-        else:
-            tasks_loss = [task.detach() for task in tasks_loss]
-
-        total_error += error * data.num_graphs
-        num_samples_local += data.num_graphs
-        for itask in range(len(tasks_loss)):
-            tasks_error[itask] += tasks_loss[itask] * data.num_graphs
-        accumulate_loss_report(model.module, data.num_graphs)
-        if use_ddstore:
-            loader.dataset.ddstore.epoch_begin()
-    if use_ddstore:
-        loader.dataset.ddstore.epoch_end()
-
-    val_error = total_error / num_samples_local
-    tasks_error = tasks_error / num_samples_local
-    if reduce_ranks:
-        val_error = reduce_values_ranks(val_error)
-        tasks_error = reduce_values_ranks(tasks_error)
-    finalize_loss_report(model.module, get_device())
-    return val_error, tasks_error
-
-
-@torch.no_grad()
-def test(
-    loader,
-    model,
-    verbosity,
-    num_tasks=None,
-    reduce_ranks=True,
-    return_samples=True,
-    compute_grad_energy=False,
-    precision="fp32",
-):
-    precision, param_dtype, _ = resolve_precision(precision)
-    autocast_context, scaler = get_autocast_and_scaler(precision)
-
-    if num_tasks is None:
-        num_tasks = (
-            len(model.module.task_names)
-            if compute_grad_energy
-            else model.module.num_heads
-        )
-
-    total_error = torch.tensor(0.0, device=get_device())
-    tasks_error = torch.zeros(num_tasks, device=get_device())
-    num_samples_local = 0
-    model.eval()
-    reset_loss_report(model.module)
-    use_ddstore = (
-        hasattr(loader.dataset, "ddstore")
-        and hasattr(loader.dataset.ddstore, "epoch_begin")
-        and bool(int(os.getenv("HYDRAGNN_USE_ddstore", "0")))
-    )
-    local_nbatch = get_nbatch(loader)
-    nbatch = MPI.COMM_WORLD.allreduce(local_nbatch, op=MPI.MIN)
-    _, rank = get_comm_size_and_rank()
-
-    if int(os.getenv("HYDRAGNN_DUMP_TESTDATA", "0")) == 1:
-        f = open(f"testdata_rank{rank}.pickle", "wb")
-    if use_ddstore:
-        loader.dataset.ddstore.epoch_begin()
-    for ibatch, data in iterate_tqdm(
-        enumerate(loader), verbosity, desc="Test", total=nbatch
-    ):
-        if ibatch >= nbatch:
-            break
-        if use_ddstore:
-            loader.dataset.ddstore.epoch_end()
-        data = move_batch_to_device(data, param_dtype)
-        if compute_grad_energy:  # for force and energy prediction
-            with torch.enable_grad():
-                data.pos.requires_grad = True
-                with autocast_context:
-                    pred = model(data)
-                    error, tasks_loss = model.module.energy_force_loss(
-                        pred, data, create_graph=False
-                    )
-        else:
-            with autocast_context:
-                head_index = get_head_indices(model, data)
-                pred = model(data)
-                mask = getattr(data, 'y_test_mask', None)
-                mask_loc = getattr(data, 'y_test_mask_loc', None)
-                # If y_test_mask is absent, QMugs test loss uses density_matrix_dim to ignore padding
-                target_dim = getattr(data, 'density_matrix_dim', None)
-                use_padding_mask = mask is None and target_dim is not None
-                error, tasks_loss = model.module.loss(
-                    pred,
-                    data.y,
-                    head_index=head_index,
-                    mask=mask,
-                    mask_loc=mask_loc,
-                    target_dim=target_dim,
-                    use_padding_mask=use_padding_mask,
-                    **_loss_data_kwargs(model, data),
-                )
-        ## FIXME: temporary
-        if int(os.getenv("HYDRAGNN_DUMP_TESTDATA", "0")) == 1:
-            if model.module.var_output:
-                pred = pred[0]
-            offset = 0
-            for i in range(len(data)):
-                n = len(data[i].pos)
-                y0 = data[i].y[1:].flatten()
-                y1 = pred[1][offset : offset + n].flatten()
-                y2 = torch.norm(
-                    data[i].y[1:].reshape(-1, 3) - pred[1][offset : offset + n, :],
-                    dim=1,
-                ).mean()
-                data_to_save = dict()
-                data_to_save["energy_true"] = data[i].y[0].detach().cpu().item()
-                data_to_save["forces_true"] = y0.detach().cpu()
-                data_to_save["energy_pred"] = pred[0][i].detach().cpu().item()
-                data_to_save["forces_pred"] = y1.detach().cpu()
-                data_to_save["forces_average_error_per_atom"] = y2.detach().cpu()
-                pickle.dump(data_to_save, f)
-                if rank == 0:
-                    print(
-                        rank,
-                        ibatch,
-                        i,
-                        data[i].x.shape,
-                        data[i].y[0].item(),
-                        pred[0][i].item(),
-                        y2.item(),
-                    )
-                offset += n
-
-        error = error.detach()
-        if torch.is_tensor(tasks_loss):
-            tasks_loss = tasks_loss.detach()
-        else:
-            tasks_loss = [task.detach() for task in tasks_loss]
-
-        total_error += error * data.num_graphs
-        num_samples_local += data.num_graphs
-        for itask in range(len(tasks_loss)):
-            tasks_error[itask] += tasks_loss[itask] * data.num_graphs
-        accumulate_loss_report(model.module, data.num_graphs)
-        if use_ddstore:
-            loader.dataset.ddstore.epoch_begin()
-    if use_ddstore:
-        loader.dataset.ddstore.epoch_end()
-
-    if int(os.getenv("HYDRAGNN_DUMP_TESTDATA", "0")) == 1:
-        f.close()
-
-    test_error = total_error / num_samples_local
-    tasks_error = tasks_error / num_samples_local
-
-    true_values = [[] for _ in range(num_tasks)]
-    predicted_values = [[] for _ in range(num_tasks)]
-
-    if return_samples:
-        if use_ddstore:
-            loader.dataset.ddstore.epoch_begin()
-        for ibatch, data in iterate_tqdm(
-            enumerate(loader), verbosity, desc="Sample", total=nbatch
-        ):
-            if ibatch >= nbatch:
-                break
-            if use_ddstore:
-                loader.dataset.ddstore.epoch_end()
-            data = move_batch_to_device(data, param_dtype)
-            if compute_grad_energy:
-                with torch.enable_grad():
-                    data.pos.requires_grad = True
-                    with autocast_context:
-                        pred = model(data)
-                        values = model.module.prediction_target_pairs(
-                            pred, data, create_graph=False
-                        )
-                        for itask, name in enumerate(model.module.task_names):
-                            task_pred, task_true = values[name]
-                            true_values[itask].append(task_true.reshape(-1, 1))
-                            predicted_values[itask].append(task_pred.reshape(-1, 1))
-            else:
-                head_index = get_head_indices(model, data)
-                ytrue = data.y
-                pred = model(data)
-                if model.module.var_output:
-                    pred = pred[0]
-                for ihead in range(model.module.num_heads):
-                    head_pre = pred[ihead].reshape(-1, 1)
-                    head_val = ytrue[head_index[ihead]]
-                    true_values[ihead].append(head_val)
-                    predicted_values[ihead].append(head_pre)
-            if use_ddstore:
-                loader.dataset.ddstore.epoch_begin()
-        if use_ddstore:
-            loader.dataset.ddstore.epoch_end()
-        for itask in range(
-            num_tasks
-        ):  ###More general for both MLIP and non-conservative model
-            predicted_values[itask] = torch.cat(predicted_values[itask], dim=0)
-            true_values[itask] = torch.cat(true_values[itask], dim=0)
-
-    if reduce_ranks:
-        test_error = reduce_values_ranks(test_error)
-        tasks_error = reduce_values_ranks(tasks_error)
-        if len(true_values[0]) > 0:
-            for itask in range(num_tasks):
-                true_values[itask] = gather_tensor_ranks(true_values[itask])
-                predicted_values[itask] = gather_tensor_ranks(predicted_values[itask])
-
-    finalize_loss_report(model.module, get_device())
-
-    return test_error, tasks_error, true_values, predicted_values

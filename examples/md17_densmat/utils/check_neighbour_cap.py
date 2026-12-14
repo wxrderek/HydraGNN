@@ -17,7 +17,7 @@ import argparse
 
 import numpy as np
 import torch
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+from hydragnn.data.pickledataset import SimplePickleDataset
 
 
 if __name__ == '__main__':

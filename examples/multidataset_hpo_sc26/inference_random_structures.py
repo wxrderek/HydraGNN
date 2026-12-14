@@ -42,12 +42,13 @@ from torch_geometric.data import Data, Batch
 from torch_geometric.transforms import RadiusGraph
 
 from hydragnn.models.create import create_model_config
-from hydragnn.train.train_validate_test import (
+from hydragnn.train.precision import (
     resolve_precision,
     move_batch_to_device,
     get_autocast_and_scaler,
 )
-from hydragnn.utils.distributed import get_device
+from hydragnn.distributed import get_device
+from hydragnn.domain_losses import uses_interatomic_potential
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -360,7 +361,7 @@ def main():
     arch = config["NeuralNetwork"]["Architecture"]
     radius = arch.get("radius", 5.0)
     max_neighbours = arch.get("max_neighbours", 20)
-    enable_ip = hydragnn.domain_losses.uses_interatomic_potential(config)
+    enable_ip = uses_interatomic_potential(config)
 
     structures = generate_structures(
         args.num_structures,

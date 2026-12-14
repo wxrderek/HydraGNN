@@ -9,16 +9,15 @@
 # SPDX-License-Identifier: BSD-3-Clause                                      #
 ##############################################################################
 
-from hydragnn.utils.distributed import setup_ddp, get_distributed_model
+from hydragnn.distributed import setup_ddp, get_distributed_model
 from hydragnn.domain_losses import uses_interatomic_potential
-from hydragnn.utils.model import load_existing_model
-from hydragnn.utils.input_config_parsing.config_utils import (
+from hydragnn.models.utils import load_existing_model
+from hydragnn.config.config_utils import (
     get_log_name_config,
     parse_deepspeed_config,
 )
 from hydragnn.models.create import create_model_config
-from hydragnn.train.train_validate_test import test
-from hydragnn.postprocess.postprocess import output_denormalize
+from hydragnn.train.loops import test
 
 deepspeed_available = True
 try:

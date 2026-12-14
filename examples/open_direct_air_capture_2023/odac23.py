@@ -8,25 +8,27 @@
 #                                                                            #
 # SPDX-License-Identifier: BSD-3-Clause                                      #
 ##############################################################################
-import os, random, torch, glob, sys, pickle, shutil, traceback
+import os
+import random
+import torch
+import glob
+import shutil
+import traceback
 import queue, threading
 import numpy as np
 from mpi4py import MPI
-from yaml import full_load
 
-from hydragnn.utils.datasets.abstractbasedataset import AbstractBaseDataset
-from torch_geometric.transforms import Distance, Spherical, LocalCartesian
+from hydragnn.data.abstractbasedataset import AbstractBaseDataset
+from torch_geometric.transforms import Distance
 from torch_geometric.data import Data
 from hydragnn.preprocess.graph_samples_checks_and_updates import (
     RadiusGraph,
     RadiusGraphPBC,
     PBCDistance,
-    PBCLocalCartesian,
     pbc_as_tensor,
-    gather_deg,
     should_skip_self_loops,
 )
-from hydragnn.utils.distributed import nsplit
+from hydragnn.distributed import nsplit
 
 # transform_coordinates = Spherical(norm=False, cat=False)
 # transform_coordinates = LocalCartesian(norm=False, cat=False)
@@ -44,9 +46,6 @@ from torch_geometric.data import Data, Dataset
 from ase.io import read
 from ase import Atoms
 import os
-from typing import List
-
-from hydragnn.utils.print.print_utils import iterate_tqdm, log
 
 
 class ExtendedXYZDataset(Dataset):
@@ -165,7 +164,7 @@ class ODAC2023(AbstractBaseDataset):
                 # dataset = ExtendedXYZDataset(total_file_list[index])
                 dataset = ExtendedXYZDataset(dataitem)
             except Exception as e:
-                print(f"Encountered {e} for {total_file_list[index]}. Ignoring ...")
+                print(f"Encountered {e} for {dataitem}. Ignoring ...")
                 os.remove(dataitem)
                 continue
 
@@ -210,7 +209,7 @@ class ODAC2023(AbstractBaseDataset):
 
             energy = torch.tensor(
                 dataset.get(index).get_total_energy(), dtype=torch.float32
-            ).unsqueeze(0)
+            ).reshape(1, 1)
 
             energy_per_atom = energy.detach().clone() / natoms
             forces = torch.tensor(dataset.get(index).get_forces(), dtype=torch.float32)

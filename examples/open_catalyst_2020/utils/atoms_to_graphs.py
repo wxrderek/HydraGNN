@@ -23,13 +23,13 @@ import numpy as np
 
 import torch
 from torch_geometric.data import Data
-from torch_geometric.transforms import Distance, Spherical, LocalCartesian
+from torch_geometric.data import InMemoryDataset
+from torch_geometric.transforms import Distance
 
 from hydragnn.preprocess.graph_samples_checks_and_updates import (
     RadiusGraph,
     RadiusGraphPBC,
     PBCDistance,
-    PBCLocalCartesian,
     pbc_as_tensor,
 )
 
@@ -127,7 +127,7 @@ class AtomsToGraphs:
             pbc = torch.tensor([False, False, False], dtype=torch.bool)
 
         energy = atoms.get_potential_energy(apply_constraint=False)
-        energy_tensor = torch.tensor(energy).to(dtype=torch.float32).unsqueeze(0)
+        energy_tensor = torch.tensor(energy).to(dtype=torch.float32).reshape(1, 1)
         energy_per_atom_tensor = energy_tensor.detach().clone() / natoms
 
         forces = torch.Tensor(atoms.get_forces(apply_constraint=False))
@@ -223,7 +223,7 @@ class AtomsToGraphs:
                 data_list.append(data)
 
         if collate_and_save:
-            data, slices = collate(data_list)
+            data, slices = InMemoryDataset.collate(data_list)
             torch.save((data, slices), processed_file_path)
 
         return data_list

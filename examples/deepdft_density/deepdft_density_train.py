@@ -30,9 +30,9 @@ np.random.seed(random_state)
 
 import hydragnn
 from hydragnn.decoders import DeepDFTDensityModel
-from hydragnn.utils.model import print_model
+from hydragnn.models.utils import print_model
 from hydragnn.utils.print.print_utils import log
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+from hydragnn.data.pickledataset import SimplePickleDataset
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'qmugs'))
@@ -96,10 +96,10 @@ if __name__ == '__main__':
     if decoder_config is None:
         raise ValueError('the config needs a NeuralNetwork.DeepDFTDecoder block')
 
-    comm_size, rank = hydragnn.utils.distributed.setup_ddp()
+    comm_size, rank = hydragnn.distributed.setup_ddp()
     logging.basicConfig(level=logging.INFO, format=f'%(levelname)s (rank {rank}): %(message)s', datefmt='%H:%M:%S')
     hydragnn.utils.print.setup_log(args.log)
-    writer = hydragnn.utils.model.get_summary_writer(args.log)
+    writer = hydragnn.models.utils.get_summary_writer(args.log)
     log(f'[INFO] DeepDFT density training, dataset {args.dataset}: {DATASETS[args.dataset]}', rank=0)
 
     basedir = DATASETS[args.dataset]
@@ -126,20 +126,20 @@ if __name__ == '__main__':
     train_loader, val_loader, test_loader = hydragnn.preprocess.create_dataloaders(
         trainset, valset, testset, config['NeuralNetwork']['Training']['batch_size']
     )
-    config = hydragnn.utils.input_config_parsing.update_config(config, train_loader, val_loader, test_loader)
+    config = hydragnn.config.update_config(config, train_loader, val_loader, test_loader)
 
     # the Base output head is never called; it keeps the stub width of the config, as for the Schur decoder
     stub_dim = config['NeuralNetwork']['Variables_of_interest']['output_dim']
     config['NeuralNetwork']['Architecture']['output_dim'] = list(stub_dim)
     config['NeuralNetwork']['Training']['precision'] = config['NeuralNetwork']['Training'].get('precision', 'fp32')
-    hydragnn.utils.input_config_parsing.save_config(config, args.log)
+    hydragnn.config.save_config(config, args.log)
 
     model = hydragnn.models.create_model_config(config=config['NeuralNetwork'], verbosity=verbosity)
     backbone_dtype = next(model.parameters()).dtype
     backbone_device = next(model.parameters()).device
     decoder_kwargs = {k: v for k, v in decoder_config.items() if k != 'enable'}
     model = DeepDFTDensityModel(model, **decoder_kwargs).to(device=backbone_device, dtype=backbone_dtype)
-    model, _ = hydragnn.utils.distributed.distributed_model_wrapper(model, None, verbosity)
+    model, _ = hydragnn.distributed.distributed_model_wrapper(model, None, verbosity)
 
     # steps per epoch as train_validate_test counts them, so the decay follows the gradient steps actually taken
     steps_per_epoch = len(train_loader)
@@ -147,7 +147,7 @@ if __name__ == '__main__':
         steps_per_epoch = min(steps_per_epoch, int(os.environ['HYDRAGNN_MAX_NUM_BATCH']))
     learning_rate = config['NeuralNetwork']['Training']['Optimizer']['learning_rate']
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
-    hydragnn.utils.model.load_existing_model_config(model, config['NeuralNetwork']['Training'], optimizer=optimizer)
+    hydragnn.models.utils.load_existing_model_config(model, config['NeuralNetwork']['Training'], optimizer=optimizer)
     epoch_start = config['NeuralNetwork']['Training'].get('epoch_start', 0)
     scheduler = DeepDFTLearningRateDecay(optimizer, learning_rate, steps_per_epoch, epoch_start)
     log(f'[INFO] Adam, initial learning rate {learning_rate}, {steps_per_epoch} steps per epoch, decay 0.96 per 100000 '
@@ -173,7 +173,7 @@ if __name__ == '__main__':
         precision=config['NeuralNetwork']['Training']['precision'],
     )
     log('[DONE] DeepDFT density training', rank=0)
-    hydragnn.utils.model.save_model(model, optimizer, args.log)
+    hydragnn.models.utils.save_model(model, optimizer, args.log)
     if writer is not None:
         writer.close()
     torch.distributed.destroy_process_group()

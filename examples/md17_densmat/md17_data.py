@@ -35,7 +35,7 @@ from rdkit import Chem
 from rdkit.Chem import rdDetermineBonds
 
 import psi4
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+from hydragnn.data.pickledataset import SimplePickleDataset
 
 # reuse the QMugs helpers so the checks match what preprocessing stores
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'qmugs'))

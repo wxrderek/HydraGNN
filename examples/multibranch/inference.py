@@ -11,10 +11,9 @@
 import os, json
 import logging
 import sys
+import torch
 from mpi4py import MPI
 import argparse
-
-import torch
 
 # FIX random seed
 random_state = 0
@@ -24,29 +23,26 @@ import numpy as np
 
 import hydragnn
 from hydragnn.utils.profiling_and_tracing.time_utils import Timer
-from hydragnn.utils.model import print_model
-from hydragnn.utils.datasets.distdataset import DistDataset
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+from hydragnn.models.utils import print_model
+from hydragnn.data.distdataset import DistDataset
 
 import hydragnn.utils.profiling_and_tracing.tracer as tr
 
-from hydragnn.utils.print.print_utils import log, log0
-from hydragnn.utils.distributed import nsplit
-from hydragnn.utils.distributed import get_device
-from hydragnn.train.train_validate_test import test
+from hydragnn.utils.print.print_utils import log0
+from hydragnn.distributed import nsplit
+from hydragnn.distributed import get_device
+from hydragnn.train.loops import test
 
 try:
-    from hydragnn.utils.datasets.adiosdataset import AdiosDataset, adios2_open
+    from hydragnn.data.adiosdataset import AdiosDataset, adios2_open
 except ImportError:
     pass
 
-from scipy.interpolate import BSpline, make_interp_spline
-import adios2 as ad2
+from scipy.interpolate import make_interp_spline
 
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from hydragnn.models import MultiTaskModelMP
-from contextlib import nullcontext
 import matplotlib.pyplot as plt
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from scipy.interpolate import griddata
@@ -169,7 +165,7 @@ if __name__ == "__main__":
     config["NeuralNetwork"]["Training"]["num_epoch"] = 1
     ##################################################################################################################
     # Always initialize for multi-rank training.
-    comm_size, rank = hydragnn.utils.distributed.setup_ddp()
+    comm_size, rank = hydragnn.distributed.setup_ddp()
     comm = MPI.COMM_WORLD
     ##################################################################################################################
     hydragnn.utils.print.setup_log(log_name)
@@ -458,10 +454,10 @@ if __name__ == "__main__":
     if args.task_parallel:
         model = MultiTaskModelMP(model, branch_id, branch_group)
     else:
-        model = hydragnn.utils.distributed.get_distributed_model(model, verbosity)
+        model = hydragnn.distributed.get_distributed_model(model, verbosity)
     # Print details of neural network architecture
     print_model(model)
-    hydragnn.utils.model.load_existing_model_config(
+    hydragnn.models.utils.load_existing_model_config(
         model, config["NeuralNetwork"]["Training"], path=os.path.dirname(modeldir)
     )
 

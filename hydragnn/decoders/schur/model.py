@@ -149,7 +149,7 @@ class SchurDecoderModel(Module):
         # that overrides forward does not go through it: MACEStack, for instance, interleaves
         # per-layer readouts and never pools, so Base.encode would quietly hand back features
         # that never saw a convolution. Refuse rather than return a wrong answer.
-        from hydragnn.models.Base import Base
+        from hydragnn.models.base import Base
 
         if isinstance(backbone, Base) and type(backbone).forward is not Base.forward:
             raise ValueError(

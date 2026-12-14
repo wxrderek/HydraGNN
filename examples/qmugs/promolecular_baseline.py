@@ -23,7 +23,7 @@ import numpy as np
 import torch
 import psi4
 from torch_geometric.loader import DataLoader
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+from hydragnn.data.pickledataset import SimplePickleDataset
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qmugs import QMugsInference

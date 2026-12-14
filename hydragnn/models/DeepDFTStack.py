@@ -16,8 +16,8 @@ import math
 import torch
 from torch import nn
 
-from .Base import Base
-from hydragnn.utils.model.deepdft.layers import (
+from .base import Base
+from hydragnn.models.backends.deepdft.layers import (
     NUM_EMBEDDED_ELEMENTS,
     Interaction,
     PaiNNInteraction,

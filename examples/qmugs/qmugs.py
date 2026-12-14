@@ -31,10 +31,10 @@ import hydragnn
 from hydragnn.decoders import SchurDecoderModel, PhiSNetMatrixModel
 from hydragnn.decoders.schur.losses import relative_errors
 from hydragnn.decoders.schur.model import trace_normalize
-from hydragnn.train.train_validate_test import move_batch_to_device, resolve_precision, get_autocast_and_scaler
-from hydragnn.utils.datasets.abstractbasedataset import AbstractBaseDataset
-from hydragnn.utils.model import print_model, loss_function_selection
-from hydragnn.utils.distributed import get_device
+from hydragnn.train.precision import move_batch_to_device, resolve_precision, get_autocast_and_scaler
+from hydragnn.data.abstractbasedataset import AbstractBaseDataset
+from hydragnn.models.utils import print_model, loss_function_selection
+from hydragnn.distributed import get_device
 from hydragnn.utils.print.print_utils import iterate_tqdm, log
 from hydragnn.preprocess.graph_samples_checks_and_updates import (
     RadiusGraph,

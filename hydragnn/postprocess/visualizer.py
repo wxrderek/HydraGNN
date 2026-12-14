@@ -13,11 +13,10 @@ import matplotlib as mpl
 
 mpl.use("Agg")
 import matplotlib.pyplot as plt
-from itertools import chain
-import time, pickle
+import pickle
 import numpy as np
 from math import sqrt, floor, ceil
-from hydragnn.utils.input_config_parsing import sanitize_filename_component
+from hydragnn.config import sanitize_filename_component
 
 plt.rcParams.update({"font.size": 18})
 
@@ -688,9 +687,12 @@ class Visualizer:
         task_loss_test,
         task_weights,
         task_names,
+        lr_history=None,
     ):
         nrow = 1
         fhist = open(f"./logs/{self.model_with_config_name}/history_loss.pckl", "wb")
+        # lr_history is appended last so existing readers indexing [0..7] keep working.
+        # It is a list (one entry per epoch) of per-param-group learning rates.
         pickle.dump(
             [
                 total_loss_train,
@@ -701,6 +703,7 @@ class Visualizer:
                 task_loss_test,
                 task_weights,
                 task_names,
+                lr_history,
             ],
             fhist,
         )

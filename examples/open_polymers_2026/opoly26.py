@@ -8,25 +8,25 @@
 #                                                                            #
 # SPDX-License-Identifier: BSD-3-Clause                                      #
 ##############################################################################
-import os, random, torch, glob, sys, shutil, pdb
+import os
+import random
+import torch
+import glob
 import numpy as np
 from fairchem.core.datasets import AseDBDataset
 from mpi4py import MPI
-from yaml import full_load
 
-from hydragnn.utils.datasets.abstractbasedataset import AbstractBaseDataset
-from torch_geometric.transforms import Distance, Spherical, LocalCartesian
+from hydragnn.data.abstractbasedataset import AbstractBaseDataset
+from torch_geometric.transforms import Distance
 from torch_geometric.data import Data
 from hydragnn.preprocess.graph_samples_checks_and_updates import (
     RadiusGraph,
     RadiusGraphPBC,
     PBCDistance,
-    PBCLocalCartesian,
     pbc_as_tensor,
     should_skip_self_loops,
-    gather_deg,
 )
-from hydragnn.utils.distributed import nsplit
+from hydragnn.distributed import nsplit
 
 # transform_coordinates = Spherical(norm=False, cat=False)
 # transform_coordinates = LocalCartesian(norm=False, cat=False)
@@ -135,7 +135,7 @@ class OPoly2026(AbstractBaseDataset):
 
             energy = torch.tensor(
                 atoms.get_total_energy(), dtype=torch.float32
-            ).unsqueeze(0)
+            ).reshape(1, 1)
 
             energy_per_atom = energy.detach().clone() / natoms
             forces = torch.tensor(atoms.get_forces(), dtype=torch.float32)

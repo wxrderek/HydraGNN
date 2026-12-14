@@ -43,7 +43,7 @@ def step_weights(n_basis: int, schedule: str, active_lo: int, active_hi: int, de
 def elementwise_residual(loss_function_type: str):
     '''the elementwise part of the norm in Section 4.2, before the sum over entries'''
 
-    # hydragnn.utils.model.loss_function_selection returns reduced losses; the per-step form
+    # hydragnn.models.utils.loss_function_selection returns reduced losses; the per-step form
     # needs the elementwise quantity so it can be summed per step and weighted by w_k.
     if loss_function_type == 'mae':
         return torch.abs

@@ -11,7 +11,7 @@ import torch
 from tqdm import tqdm
 from rdkit import Chem
 
-from hydragnn.utils.input_config_parsing.variable_schema import (
+from hydragnn.config.variable_schema import (
     parse_variable_schema,
     prepare_data_from_schema,
 )

@@ -148,14 +148,11 @@ pip_retry h5py==3.16.0
 pip_retry pandas==2.3.3
 pip_retry pyarrow
 pip_retry pandapower==3.5.4
-pip_retry tensorflow
-pip_retry tensorflow_datasets
 pip_retry vesin==0.4.2
 
 subbanner "Install model-specific backbone dependencies"
-MODEL_REQUIREMENTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)/requirements-specific-models.txt"
-[[ -f "$MODEL_REQUIREMENTS" ]] || { echo "Missing $MODEL_REQUIREMENTS" >&2; exit 1; }
-pip_retry -r "$MODEL_REQUIREMENTS"
+# Mirrors the pyproject.toml [uma] extra.
+pip_retry omegaconf monty
 
 # ============================================================
 # ROCm detection + ROCm-aware PyTorch

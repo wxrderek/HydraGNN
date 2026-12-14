@@ -23,7 +23,7 @@ from torch_geometric.transforms import Distance
 
 import hydragnn
 from hydragnn.decoders import SchurDecoderModel, PhiSNetMatrixModel
-from hydragnn.utils.model import print_model
+from hydragnn.models.utils import print_model
 from hydragnn.utils.pooling import graph_pooled_dim
 from hydragnn.utils.print.print_utils import iterate_tqdm, log, log0
 from hydragnn.preprocess.graph_samples_checks_and_updates import (
@@ -34,14 +34,14 @@ from hydragnn.preprocess.graph_samples_checks_and_updates import (
 import hydragnn.utils.profiling_and_tracing.tracer as tr
 from hydragnn.utils.profiling_and_tracing.time_utils import Timer
 
-from hydragnn.utils.datasets.distdataset import DistDataset
-from hydragnn.utils.datasets.pickledataset import (
+from hydragnn.data.distdataset import DistDataset
+from hydragnn.data.pickledataset import (
     SimplePickleWriter,
     SimplePickleDataset,
 )
 
 try:
-    from hydragnn.utils.datasets.adiosdataset import AdiosWriter, AdiosDataset
+    from hydragnn.data.adiosdataset import AdiosWriter, AdiosDataset
 except ImportError:
     pass
 
@@ -318,7 +318,7 @@ if __name__ == "__main__":
     if args.num_epoch is not None: 
         config["NeuralNetwork"]["Training"]["num_epoch"] = args.num_epoch
     
-    comm_size, rank = hydragnn.utils.distributed.setup_ddp()
+    comm_size, rank = hydragnn.distributed.setup_ddp()
     comm = MPI.COMM_WORLD
 
     # logging
@@ -329,7 +329,7 @@ if __name__ == "__main__":
     )
     log_name = "QMugs" if args.log is None else args.log
     hydragnn.utils.print.setup_log(log_name)
-    writer = hydragnn.utils.model.get_summary_writer(log_name)
+    writer = hydragnn.models.utils.get_summary_writer(log_name)
 
     # placed after setup_log so the lines below reach run.log
     # a dense head output is the delta against the promolecular matrix exactly for delta output names
@@ -582,7 +582,7 @@ if __name__ == "__main__":
         trainset, valset, testset, config["NeuralNetwork"]["Training"]["batch_size"]
     )
 
-    config = hydragnn.utils.input_config_parsing.update_config(
+    config = hydragnn.config.update_config(
         config, train_loader, val_loader, test_loader
     )
 
@@ -746,7 +746,7 @@ if __name__ == "__main__":
 
     # LINE BELOW THROWS DIMENSION MISMATCH ERROR
     # if output dimension is not invariant and not specified in the config and script
-    hydragnn.utils.input_config_parsing.save_config(config, log_name)
+    hydragnn.config.save_config(config, log_name)
 
     timer.stop()
 
@@ -788,7 +788,7 @@ if __name__ == "__main__":
         log(f"[INFO] PhiSNet matrix head attached: target={phisnet_config.get('target', 'total')}, "
             f"loss={phisnet_config.get('loss', 'entrywise')}", rank=0)
 
-    model, _ = hydragnn.utils.distributed.distributed_model_wrapper(
+    model, _ = hydragnn.distributed.distributed_model_wrapper(
         model, None, verbosity
     )
 
@@ -802,7 +802,7 @@ if __name__ == "__main__":
     log("[DONE] New HydraGNN model loaded", rank=0)
     print_model(model)
 
-    hydragnn.utils.model.load_existing_model_config(
+    hydragnn.models.utils.load_existing_model_config(
         model, config["NeuralNetwork"]["Training"], optimizer=optimizer
     )
 
@@ -837,7 +837,7 @@ if __name__ == "__main__":
     )
     log("[DONE] HydraGNN model training complete", rank=0)
 
-    hydragnn.utils.model.save_model(model, optimizer, log_name)
+    hydragnn.models.utils.save_model(model, optimizer, log_name)
     hydragnn.utils.profiling_and_tracing.print_timers(verbosity)
     if writer is not None:
         writer.close()

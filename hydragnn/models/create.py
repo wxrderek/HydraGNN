@@ -9,73 +9,46 @@
 # SPDX-License-Identifier: BSD-3-Clause                                      #
 ##############################################################################
 
-import os
 import torch
-from torch_geometric.data import Data
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Dict, List, Union
 
-from hydragnn.architecture_defaults import MODEL_SPECIFIC_ARCHITECTURE_DEFAULTS
-from hydragnn.domain_losses import create_domain_loss
-from hydragnn.utils.input_config_parsing.config_utils import edge_type_dims
-from hydragnn.models.Base import Base
-from hydragnn.models.GINStack import GINStack
-from hydragnn.models.PNAStack import PNAStack
-from hydragnn.models.PNAPlusStack import PNAPlusStack
-from hydragnn.models.GATStack import GATStack
-from hydragnn.models.MFCStack import MFCStack
-from hydragnn.models.CGCNNStack import CGCNNStack
-from hydragnn.models.SAGEStack import SAGEStack
-from hydragnn.models.SCFStack import SCFStack
-from hydragnn.models.DIMEStack import DIMEStack
-from hydragnn.models.EGCLStack import EGCLStack
-from hydragnn.models.PNAEqStack import PNAEqStack
-from hydragnn.models.PAINNStack import PAINNStack
-from hydragnn.models.MACEStack import MACEStack
-from hydragnn.models.AllScAIPStack import AllScAIPStack
-from hydragnn.models.UMAStack import UMAStack
-from hydragnn.models.PhiSNetStack import PhiSNetStack
-from hydragnn.models.DeepDFTStack import DeepDFTPaiNNStack, DeepDFTSchNetStack
-from hydragnn.models.heterogeneous import (
-    HeteroGINStack,
-    HeteroSAGEStack,
-    HeteroGATStack,
-    HeteroPNAStack,
-    HeteroHGTStack,
-    HeteroHEATStack,
-    HeteroRGATStack,
+from hydragnn.model_settings import (
+    AllScAIPSettings,
+    CompositeSettings,
+    DeepONetSettings,
+    EquivariantAttentionSettings,
+    FluxGNNSettings,
+    FNOSettings,
+    GINOSettings,
+    GSNOSettings,
+    MeshGraphNetSettings,
+    MultiscaleMGNSettings,
+    DeepDFTSettings,
+    PhiSNetSettings,
+    RIGNOSettings,
+    UMASettings,
 )
+from hydragnn.domain_losses import create_domain_loss
+from hydragnn.config.variable_schema import edge_type_dims
+from hydragnn.models.registry import get_capabilities, get_model_builder
 
-# InteratomicPotential functionality is now implemented via wrapper composition
-
-from hydragnn.utils.distributed import get_device
+from hydragnn.distributed import get_device
 from hydragnn.utils.profiling_and_tracing.time_utils import Timer
-from hydragnn.train.train_validate_test import resolve_precision
+from hydragnn.train.precision import resolve_precision
 
 
-def compute_forces_and_hessian(
-    energy, positions, *, compute_hessian=False, create_graph=False
-):
-    """Differentiate scalar graph energy into forces and a Cartesian Hessian."""
-    forces = -torch.autograd.grad(
-        energy,
-        positions,
-        grad_outputs=torch.ones_like(energy),
-        retain_graph=create_graph or compute_hessian,
-        create_graph=create_graph or compute_hessian,
-    )[0]
-    if not compute_hessian:
-        return forces, None
-
-    rows = []
-    for component in forces.reshape(-1):
-        force_gradient = torch.autograd.grad(
-            component,
-            positions,
-            retain_graph=True,
-            create_graph=create_graph,
-        )[0]
-        rows.append(-force_gradient.reshape(-1))
-    return forces, torch.stack(rows)
+def _stress_term_enabled(domain_loss_config):
+    if not domain_loss_config or not domain_loss_config.get("enabled", False):
+        return False
+    if domain_loss_config.get("provider") != "interatomic_potential":
+        return False
+    terms = domain_loss_config.get("supervised", {}).get("terms", [])
+    return any(
+        term.get("variable") == "stress" and float(term.get("weight", 0.0)) > 0
+        for term in terms
+    )
 
 
 def create_model_config(
@@ -85,7 +58,6 @@ def create_model_config(
     metadata=None,
     node_input_dims=None,
 ):
-    model_defaults = MODEL_SPECIFIC_ARCHITECTURE_DEFAULTS
     model = create_model(
         mpnn_type=config["Architecture"]["mpnn_type"],
         input_dim=config["Architecture"]["input_dim"],
@@ -147,167 +119,22 @@ def create_model_config(
         ),
         graph_pooling=config["Architecture"].get("graph_pooling", "mean"),
         max_nodes=config["Architecture"].get("max_nodes", None),
-        equivariant_attn_lmax=config["Architecture"].get("equivariant_attn_lmax", 1),
-        equivariant_attn_num_radial=config["Architecture"].get(
-            "equivariant_attn_num_radial", 16
+        equivariant_attn=EquivariantAttentionSettings.from_mapping(
+            config["Architecture"]
         ),
-        equivariant_attn_num_hidden_layers=config["Architecture"].get(
-            "equivariant_attn_num_hidden_layers", 1
-        ),
-        equivariant_attn_feedforward_multiplier=config["Architecture"].get(
-            "equivariant_attn_feedforward_multiplier", 2
-        ),
-        equivariant_attn_allow_scalar_only=config["Architecture"].get(
-            "equivariant_attn_allow_scalar_only", False
-        ),
-        equivariant_attn_require_tensor_coupling=config["Architecture"].get(
-            "equivariant_attn_require_tensor_coupling", True
-        ),
-        equivariant_attn_chunk_size=config["Architecture"].get(
-            "equivariant_attn_chunk_size", 512
-        ),
-        equivariant_attn_coupling_mode=config["Architecture"].get(
-            "equivariant_attn_coupling_mode", "parallel"
-        ),
-        equivariant_attn_periodic=config["Architecture"].get(
-            "equivariant_attn_periodic", False
-        ),
-        equivariant_attn_periodic_replication=config["Architecture"].get(
-            "equivariant_attn_periodic_replication", 1
-        ),
-        # AllScAIP-specific
-        allscaip_num_heads=config["Architecture"].get(
-            "allscaip_num_heads", model_defaults["allscaip_num_heads"]
-        ),
-        allscaip_freq_list=config["Architecture"].get(
-            "allscaip_freq_list", model_defaults["allscaip_freq_list"]
-        ),
-        allscaip_atten_name=config["Architecture"].get(
-            "allscaip_atten_name", model_defaults["allscaip_atten_name"]
-        ),
-        allscaip_use_node_path=config["Architecture"].get(
-            "allscaip_use_node_path", model_defaults["allscaip_use_node_path"]
-        ),
-        allscaip_use_sincx_mask=config["Architecture"].get(
-            "allscaip_use_sincx_mask", model_defaults["allscaip_use_sincx_mask"]
-        ),
-        allscaip_use_freq_mask=config["Architecture"].get(
-            "allscaip_use_freq_mask", model_defaults["allscaip_use_freq_mask"]
-        ),
-        allscaip_max_num_elements=config["Architecture"].get(
-            "allscaip_max_num_elements",
-            model_defaults["allscaip_max_num_elements"],
-        ),
-        allscaip_knn_soft=config["Architecture"].get(
-            "allscaip_knn_soft", model_defaults["allscaip_knn_soft"]
-        ),
-        allscaip_distance_function=config["Architecture"].get(
-            "allscaip_distance_function",
-            model_defaults["allscaip_distance_function"],
-        ),
-        allscaip_normalization=config["Architecture"].get(
-            "allscaip_normalization", model_defaults["allscaip_normalization"]
-        ),
-        allscaip_mlp_dropout=config["Architecture"].get(
-            "allscaip_mlp_dropout", model_defaults["allscaip_mlp_dropout"]
-        ),
-        allscaip_atten_dropout=config["Architecture"].get(
-            "allscaip_atten_dropout", model_defaults["allscaip_atten_dropout"]
-        ),
-        allscaip_use_residual_scaling=config["Architecture"].get(
-            "allscaip_use_residual_scaling",
-            model_defaults["allscaip_use_residual_scaling"],
-        ),
-        allscaip_regress_stress=config["Architecture"].get(
-            "allscaip_regress_stress", model_defaults["allscaip_regress_stress"]
-        ),
-        allscaip_use_chunked_graph=config["Architecture"].get(
-            "allscaip_use_chunked_graph", model_defaults["allscaip_use_chunked_graph"]
-        ),
-        allscaip_graph_chunk_size=config["Architecture"].get(
-            "allscaip_graph_chunk_size", model_defaults["allscaip_graph_chunk_size"]
-        ),
-        allscaip_knn_use_low_mem=config["Architecture"].get(
-            "allscaip_knn_use_low_mem", model_defaults["allscaip_knn_use_low_mem"]
-        ),
-        allscaip_dataset_list=config["Architecture"].get(
-            "allscaip_dataset_list", model_defaults["allscaip_dataset_list"].copy()
-        ),
-        # UMA-specific
-        uma_mmax=config["Architecture"].get("uma_mmax", model_defaults["uma_mmax"]),
-        uma_grid_resolution=config["Architecture"].get(
-            "uma_grid_resolution", model_defaults["uma_grid_resolution"]
-        ),
-        uma_edge_channels=config["Architecture"].get(
-            "uma_edge_channels", model_defaults["uma_edge_channels"]
-        ),
-        uma_hidden_channels=config["Architecture"].get(
-            "uma_hidden_channels", model_defaults["uma_hidden_channels"]
-        ),
-        uma_norm_type=config["Architecture"].get(
-            "uma_norm_type", model_defaults["uma_norm_type"]
-        ),
-        uma_ff_type=config["Architecture"].get(
-            "uma_ff_type", model_defaults["uma_ff_type"]
-        ),
-        uma_use_chg_spin=config["Architecture"].get(
-            "uma_use_chg_spin", model_defaults["uma_use_chg_spin"]
-        ),
-        uma_max_num_elements=config["Architecture"].get(
-            "uma_max_num_elements", model_defaults["uma_max_num_elements"]
-        ),
-        uma_variant=config["Architecture"].get(
-            "uma_variant", model_defaults["uma_variant"]
-        ),
-        uma_num_experts=config["Architecture"].get(
-            "uma_num_experts", model_defaults["uma_num_experts"]
-        ),
-        uma_moe_dropout=config["Architecture"].get(
-            "uma_moe_dropout", model_defaults["uma_moe_dropout"]
-        ),
-        uma_use_composition_embedding=config["Architecture"].get(
-            "uma_use_composition_embedding",
-            model_defaults["uma_use_composition_embedding"],
-        ),
-        uma_equivariant_vector_head=config["Architecture"].get(
-            "uma_equivariant_vector_head",
-            model_defaults["uma_equivariant_vector_head"],
-        ),
-        uma_vector_head_index=config["Architecture"].get(
-            "uma_vector_head_index", model_defaults["uma_vector_head_index"]
-        ),
-        # PhiSNet-specific
-        phisnet_graph=config["Architecture"].get(
-            "phisnet_graph", model_defaults["phisnet_graph"]
-        ),
-        phisnet_rbf_initial_gamma=config["Architecture"].get(
-            "phisnet_rbf_initial_gamma", model_defaults["phisnet_rbf_initial_gamma"]
-        ),
-        phisnet_num_residual_pre_x=config["Architecture"].get(
-            "phisnet_num_residual_pre_x", model_defaults["phisnet_num_residual_pre_x"]
-        ),
-        phisnet_num_residual_post_x=config["Architecture"].get(
-            "phisnet_num_residual_post_x", model_defaults["phisnet_num_residual_post_x"]
-        ),
-        phisnet_num_residual_pre_vi=config["Architecture"].get(
-            "phisnet_num_residual_pre_vi", model_defaults["phisnet_num_residual_pre_vi"]
-        ),
-        phisnet_num_residual_pre_vj=config["Architecture"].get(
-            "phisnet_num_residual_pre_vj", model_defaults["phisnet_num_residual_pre_vj"]
-        ),
-        phisnet_num_residual_post_v=config["Architecture"].get(
-            "phisnet_num_residual_post_v", model_defaults["phisnet_num_residual_post_v"]
-        ),
-        phisnet_num_residual_output=config["Architecture"].get(
-            "phisnet_num_residual_output", model_defaults["phisnet_num_residual_output"]
-        ),
-        # DeepDFT-specific
-        deepdft_gaussian_step=config["Architecture"].get(
-            "deepdft_gaussian_step", model_defaults["deepdft_gaussian_step"]
-        ),
-        deepdft_graph=config["Architecture"].get(
-            "deepdft_graph", model_defaults["deepdft_graph"]
-        ),
+        allscaip=AllScAIPSettings.from_mapping(config["Architecture"]),
+        uma=UMASettings.from_mapping(config["Architecture"]),
+        mgn=MeshGraphNetSettings.from_mapping(config["Architecture"]),
+        msmgn=MultiscaleMGNSettings.from_mapping(config["Architecture"]),
+        rigno=RIGNOSettings.from_mapping(config["Architecture"]),
+        fluxgnn=FluxGNNSettings.from_mapping(config["Architecture"]),
+        fno=FNOSettings.from_mapping(config["Architecture"]),
+        gino=GINOSettings.from_mapping(config["Architecture"]),
+        gsno=GSNOSettings.from_mapping(config["Architecture"]),
+        deeponet=DeepONetSettings.from_mapping(config["Architecture"]),
+        composite=CompositeSettings.from_mapping(config["Architecture"]),
+        phisnet=PhiSNetSettings.from_mapping(config["Architecture"]),
+        deepdft=DeepDFTSettings.from_mapping(config["Architecture"]),
         hetero_pooling_mode=config["Architecture"].get("hetero_pooling_mode", "sum"),
         node_target_type=config["Architecture"].get("node_target_type", None),
         share_relation_weights=config["Architecture"].get(
@@ -337,7 +164,32 @@ def create_model_config(
     return model.to(dtype=param_dtype)
 
 
-# FIXME: interface does not include ilossweights_hyperp, ilossweights_nll, dropout
+_SETTINGS_CLASSES = {
+    "equivariant_attn": EquivariantAttentionSettings,
+    "allscaip": AllScAIPSettings,
+    "uma": UMASettings,
+    "mgn": MeshGraphNetSettings,
+    "msmgn": MultiscaleMGNSettings,
+    "rigno": RIGNOSettings,
+    "fluxgnn": FluxGNNSettings,
+    "fno": FNOSettings,
+    "gino": GINOSettings,
+    "gsno": GSNOSettings,
+    "deeponet": DeepONetSettings,
+    "composite": CompositeSettings,
+    "phisnet": PhiSNetSettings,
+    "deepdft": DeepDFTSettings,
+}
+
+
+def _resolve_settings(settings_cls, settings, flat_settings):
+    """Merge legacy flat ``<prefix>_*`` keyword arguments into a settings object."""
+    overrides = settings_cls.pop_from(flat_settings)
+    settings = settings if settings is not None else settings_cls()
+    return replace(settings, **overrides) if overrides else settings
+
+
+# FIXME: interface does not include dropout
 def create_model(
     mpnn_type: str,
     input_dim: int,
@@ -384,61 +236,8 @@ def create_model(
     graph_attr_dim: int = 0,
     graph_attr_conditioning_mode: str = "fuse_pool",
     graph_pooling: str = "mean",
-    equivariant_attn_lmax: int = 1,
-    equivariant_attn_num_radial: int = 16,
-    equivariant_attn_feedforward_multiplier: int = 2,
-    equivariant_attn_allow_scalar_only: bool = False,
-    equivariant_attn_require_tensor_coupling: bool = True,
-    equivariant_attn_chunk_size: int | None = 512,
-    equivariant_attn_coupling_mode: str = "parallel",
-    equivariant_attn_periodic: bool = False,
-    equivariant_attn_periodic_replication: int | list[int] = 1,
-    # AllScAIP-specific
-    allscaip_num_heads: int = 8,
-    allscaip_freq_list: List[int] = None,
-    allscaip_atten_name: str = "math",
-    allscaip_use_node_path: bool = True,
-    allscaip_use_sincx_mask: bool = True,
-    allscaip_use_freq_mask: bool = True,
-    allscaip_max_num_elements: int = 119,
-    allscaip_knn_soft: bool = True,
-    allscaip_distance_function: str = "gaussian",
-    allscaip_normalization: str = "rmsnorm",
-    allscaip_mlp_dropout: float = 0.0,
-    allscaip_atten_dropout: float = 0.0,
-    allscaip_use_residual_scaling: bool = True,
-    allscaip_regress_stress: bool = False,
-    allscaip_use_chunked_graph: bool = False,
-    allscaip_graph_chunk_size: int = 512,
-    allscaip_knn_use_low_mem: bool = True,
-    allscaip_dataset_list: List[str] = None,
-    # UMA-specific
-    uma_mmax: int = 2,
-    uma_grid_resolution: int = None,
-    uma_edge_channels: int = 128,
-    uma_hidden_channels: int = None,
-    uma_norm_type: str = "rms_norm_sh",
-    uma_ff_type: str = "grid",
-    uma_use_chg_spin: bool = False,
-    uma_max_num_elements: int = 100,
-    uma_variant: str = "S",
-    uma_num_experts: int = None,
-    uma_moe_dropout: float = 0.0,
-    uma_use_composition_embedding: bool = False,
-    uma_equivariant_vector_head: bool = False,
-    uma_vector_head_index: int = None,
-    # PhiSNet-specific
-    phisnet_graph: str = "within_cutoff",
-    phisnet_rbf_initial_gamma: float = None,
-    phisnet_num_residual_pre_x: int = 1,
-    phisnet_num_residual_post_x: int = 1,
-    phisnet_num_residual_pre_vi: int = 1,
-    phisnet_num_residual_pre_vj: int = 1,
-    phisnet_num_residual_post_v: int = 1,
-    phisnet_num_residual_output: int = 1,
-    # DeepDFT-specific
-    deepdft_gaussian_step: float = 0.1,
-    deepdft_graph: str = "within_cutoff",
+    # Keyword-only: the removed flat family params used to follow graph_pooling.
+    *,
     hetero_pooling_mode: str = "sum",
     node_target_type: str = None,
     share_relation_weights: bool = False,
@@ -452,962 +251,55 @@ def create_model(
     use_gpu: bool = True,
     periodic_boundary_conditions: bool = False,
     attn_only: bool = False,
-    *,
-    equivariant_attn_num_hidden_layers: int = 1,
     attn_node_types: List[str] = None,
     structural_encoding: dict = None,
+    equivariant_attn: EquivariantAttentionSettings | None = None,
+    allscaip: AllScAIPSettings | None = None,
+    uma: UMASettings | None = None,
+    mgn: MeshGraphNetSettings | None = None,
+    msmgn: MultiscaleMGNSettings | None = None,
+    rigno: RIGNOSettings | None = None,
+    fluxgnn: FluxGNNSettings | None = None,
+    fno: FNOSettings | None = None,
+    gino: GINOSettings | None = None,
+    gsno: GSNOSettings | None = None,
+    deeponet: DeepONetSettings | None = None,
+    composite: CompositeSettings | None = None,
+    phisnet: PhiSNetSettings | None = None,
+    deepdft: DeepDFTSettings | None = None,
+    # max nodes of any graph in the dataset, read by the concatenating graph poolers
     max_nodes: int = None,
+    **flat_settings,
 ):
+    params = dict(locals())
+    flat_settings = params.pop("flat_settings")
+    for name, settings_cls in _SETTINGS_CLASSES.items():
+        params[name] = _resolve_settings(settings_cls, params[name], flat_settings)
+    if flat_settings:
+        raise TypeError(
+            f"create_model() got unexpected keyword arguments: {sorted(flat_settings)}"
+        )
+    if (
+        _stress_term_enabled(domain_loss_config)
+        and not params["allscaip"].regress_stress
+    ):
+        params["allscaip"] = replace(params["allscaip"], regress_stress=True)
+    params = SimpleNamespace(**params)
+
     timer = Timer("create_model")
     timer.start()
     torch.manual_seed(0)
 
     device = get_device(use_gpu, verbosity_level=verbosity)
 
-    # Note: model-specific inputs must come first.
-    if mpnn_type == "GIN":
-        model = GINStack(
-            "inv_node_feat, equiv_node_feat, edge_index",
-            "inv_node_feat, edge_index",
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
+    unsupported = set(output_type) - get_capabilities(mpnn_type).output_levels
+    if unsupported:
+        raise ValueError(
+            f"{mpnn_type} cannot predict {sorted(unsupported)} outputs; supported "
+            f"levels: {sorted(get_capabilities(mpnn_type).output_levels)}"
         )
 
-    elif mpnn_type == "PNA":
-        assert pna_deg is not None, "PNA requires degree input."
-        model = PNAStack(
-            "inv_node_feat, equiv_node_feat, edge_index",
-            "inv_node_feat, edge_index",
-            pna_deg,
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-
-    elif mpnn_type == "PNAPlus":
-        assert pna_deg is not None, "PNAPlus requires degree input."
-        assert (
-            envelope_exponent is not None
-        ), "PNAPlus requires envelope_exponent input."
-        assert num_radial is not None, "PNAPlus requires num_radial input."
-        assert radius is not None, "PNAPlus requires radius input."
-        model = PNAPlusStack(
-            "inv_node_feat, equiv_node_feat, edge_index, rbf",
-            "inv_node_feat, edge_index, rbf",
-            pna_deg,
-            edge_dim,
-            envelope_exponent,
-            num_radial,
-            radius,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-
-    elif mpnn_type == "GAT":
-        # FIXME: expose options to users
-        heads = 6
-        negative_slope = 0.05
-        model = GATStack(
-            "inv_node_feat, equiv_node_feat, edge_index",
-            "inv_node_feat, edge_index",
-            heads,
-            negative_slope,
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-
-    elif mpnn_type == "MFC":
-        assert max_neighbours is not None, "MFC requires max_neighbours input."
-        model = MFCStack(
-            "inv_node_feat, equiv_node_feat, edge_index",
-            "inv_node_feat, edge_index",
-            max_neighbours,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-
-    elif mpnn_type == "CGCNN":
-        model = CGCNNStack(
-            "inv_node_feat, equiv_node_feat, edge_index",  # input_args
-            "inv_node_feat, edge_index",  # conv_args
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-
-    elif mpnn_type == "SAGE":
-        model = SAGEStack(
-            "inv_node_feat, equiv_node_feat, edge_index",  # input_args
-            "inv_node_feat, edge_index",  # conv_args
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-
-    elif mpnn_type == "SchNet":
-        assert num_gaussians is not None, "SchNet requires num_guassians input."
-        assert num_filters is not None, "SchNet requires num_filters input."
-        assert radius is not None, "SchNet requires radius input."
-        model = SCFStack(
-            "",  # Depends on SchNet usage of edge_features
-            "inv_node_feat, equiv_node_feat, edge_index, edge_weight, edge_rbf",
-            num_filters,
-            edge_dim,
-            num_gaussians,
-            radius,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            max_neighbours=max_neighbours,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            equivariant_attn_num_hidden_layers=equivariant_attn_num_hidden_layers,
-            equivariant_attn_lmax=equivariant_attn_lmax,
-            equivariant_attn_num_radial=equivariant_attn_num_radial,
-            equivariant_attn_feedforward_multiplier=(
-                equivariant_attn_feedforward_multiplier
-            ),
-            equivariant_attn_allow_scalar_only=equivariant_attn_allow_scalar_only,
-            equivariant_attn_require_tensor_coupling=(
-                equivariant_attn_require_tensor_coupling
-            ),
-            equivariant_attn_chunk_size=equivariant_attn_chunk_size,
-            equivariant_attn_coupling_mode=equivariant_attn_coupling_mode,
-            equivariant_attn_periodic=equivariant_attn_periodic,
-            equivariant_attn_periodic_replication=(
-                equivariant_attn_periodic_replication
-            ),
-        )
-
-    elif mpnn_type == "DimeNet":
-        assert basis_emb_size is not None, "DimeNet requires basis_emb_size input."
-        assert (
-            envelope_exponent is not None
-        ), "DimeNet requires envelope_exponent input."
-        assert int_emb_size is not None, "DimeNet requires int_emb_size input."
-        assert out_emb_size is not None, "DimeNet requires out_emb_size input."
-        assert num_after_skip is not None, "DimeNet requires num_after_skip input."
-        assert num_before_skip is not None, "DimeNet requires num_before_skip input."
-        assert num_radial is not None, "DimeNet requires num_radial input."
-        assert num_spherical is not None, "DimeNet requires num_spherical input."
-        assert radius is not None, "DimeNet requires radius input."
-        model = DIMEStack(
-            "inv_node_feat, equiv_node_feat, rbf, sbf, i, j, idx_kj, idx_ji, num_nodes",  # input_args
-            "",  # conv_args
-            basis_emb_size,
-            envelope_exponent,
-            int_emb_size,
-            out_emb_size,
-            num_after_skip,
-            num_before_skip,
-            num_radial,
-            num_spherical,
-            edge_dim,
-            radius,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            max_neighbours=max_neighbours,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            equivariant_attn_num_hidden_layers=equivariant_attn_num_hidden_layers,
-            equivariant_attn_lmax=equivariant_attn_lmax,
-            equivariant_attn_num_radial=equivariant_attn_num_radial,
-            equivariant_attn_feedforward_multiplier=(
-                equivariant_attn_feedforward_multiplier
-            ),
-            equivariant_attn_allow_scalar_only=equivariant_attn_allow_scalar_only,
-            equivariant_attn_require_tensor_coupling=(
-                equivariant_attn_require_tensor_coupling
-            ),
-            equivariant_attn_chunk_size=equivariant_attn_chunk_size,
-            equivariant_attn_coupling_mode=equivariant_attn_coupling_mode,
-            equivariant_attn_periodic=equivariant_attn_periodic,
-            equivariant_attn_periodic_replication=(
-                equivariant_attn_periodic_replication
-            ),
-        )
-
-    elif mpnn_type == "EGNN":
-        model = EGCLStack(
-            "inv_node_feat, equiv_node_feat, edge_index, edge_attr, edge_shifts",  # input_args
-            "",  # conv_args
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            max_neighbours=max_neighbours,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            max_nodes=max_nodes,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-
-    elif mpnn_type == "PAINN":
-        model = PAINNStack(
-            # edge_dim,   # To-do add edge_features
-            "inv_node_feat, equiv_node_feat, edge_index, diff, dist",
-            "inv_node_feat, equiv_node_feat, edge_index, diff, dist",
-            edge_dim,
-            num_radial,
-            radius,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            max_nodes=max_nodes,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            equivariant_attn_num_hidden_layers=equivariant_attn_num_hidden_layers,
-            equivariant_attn_lmax=equivariant_attn_lmax,
-            equivariant_attn_num_radial=equivariant_attn_num_radial,
-            equivariant_attn_feedforward_multiplier=(
-                equivariant_attn_feedforward_multiplier
-            ),
-            equivariant_attn_allow_scalar_only=equivariant_attn_allow_scalar_only,
-            equivariant_attn_require_tensor_coupling=(
-                equivariant_attn_require_tensor_coupling
-            ),
-            equivariant_attn_chunk_size=equivariant_attn_chunk_size,
-            equivariant_attn_coupling_mode=equivariant_attn_coupling_mode,
-            equivariant_attn_periodic=equivariant_attn_periodic,
-            equivariant_attn_periodic_replication=(
-                equivariant_attn_periodic_replication
-            ),
-        )
-
-    elif mpnn_type == "PNAEq":
-        assert pna_deg is not None, "PNAEq requires degree input."
-        model = PNAEqStack(
-            "inv_node_feat, equiv_node_feat, edge_index, edge_rbf, edge_vec",
-            "inv_node_feat, equiv_node_feat, edge_index, edge_rbf, edge_vec",
-            pna_deg,
-            edge_dim,
-            num_radial,
-            radius,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            equivariant_attn_num_hidden_layers=equivariant_attn_num_hidden_layers,
-            equivariant_attn_lmax=equivariant_attn_lmax,
-            equivariant_attn_num_radial=equivariant_attn_num_radial,
-            equivariant_attn_feedforward_multiplier=(
-                equivariant_attn_feedforward_multiplier
-            ),
-            equivariant_attn_allow_scalar_only=equivariant_attn_allow_scalar_only,
-            equivariant_attn_require_tensor_coupling=(
-                equivariant_attn_require_tensor_coupling
-            ),
-            equivariant_attn_chunk_size=equivariant_attn_chunk_size,
-            equivariant_attn_coupling_mode=equivariant_attn_coupling_mode,
-            equivariant_attn_periodic=equivariant_attn_periodic,
-            equivariant_attn_periodic_replication=(
-                equivariant_attn_periodic_replication
-            ),
-        )
-
-    elif mpnn_type == "MACE":
-        assert radius is not None, "MACE requires radius input."
-        assert num_radial is not None, "MACE requires num_radial input."
-        assert max_ell is not None, "MACE requires max_ell input."
-        assert node_max_ell is not None, "MACE requires node_max_ell input."
-        assert max_ell >= 1, "MACE requires max_ell >= 1."
-        assert node_max_ell >= 1, "MACE requires node_max_ell >= 1."
-        model = MACEStack(
-            "node_attributes, equiv_node_feat, inv_node_feat, edge_attributes, edge_features, edge_index",
-            "node_attributes, edge_attributes, edge_features, edge_index",
-            radius,
-            radial_type,
-            distance_transform,
-            num_radial,
-            edge_dim,
-            max_ell,
-            node_max_ell,
-            avg_num_neighbors,
-            envelope_exponent,
-            correlation,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            equivariant_attn_num_hidden_layers=equivariant_attn_num_hidden_layers,
-            equivariant_attn_lmax=equivariant_attn_lmax,
-            equivariant_attn_num_radial=equivariant_attn_num_radial,
-            equivariant_attn_feedforward_multiplier=(
-                equivariant_attn_feedforward_multiplier
-            ),
-            equivariant_attn_allow_scalar_only=equivariant_attn_allow_scalar_only,
-            equivariant_attn_require_tensor_coupling=(
-                equivariant_attn_require_tensor_coupling
-            ),
-            equivariant_attn_chunk_size=equivariant_attn_chunk_size,
-            equivariant_attn_coupling_mode=equivariant_attn_coupling_mode,
-            equivariant_attn_periodic=equivariant_attn_periodic,
-            equivariant_attn_periodic_replication=(
-                equivariant_attn_periodic_replication
-            ),
-        )
-
-    elif mpnn_type == "AllScAIP":
-        assert radius is not None, "AllScAIP requires radius input."
-        assert max_neighbours is not None, "AllScAIP requires max_neighbours input."
-        model = AllScAIPStack(
-            # input_args / conv_args are consumed by Base.__init__ but are
-            # unused at runtime because AllScAIP performs its own message
-            # passing. We pass canonical strings for consistency.
-            "inv_node_feat, equiv_node_feat",
-            "inv_node_feat",
-            radius,
-            max_neighbours,
-            allscaip_num_heads,
-            allscaip_freq_list,
-            allscaip_atten_name,
-            allscaip_use_node_path,
-            allscaip_use_sincx_mask,
-            allscaip_use_freq_mask,
-            allscaip_max_num_elements,
-            allscaip_knn_soft,
-            allscaip_distance_function,
-            allscaip_normalization,
-            allscaip_mlp_dropout,
-            allscaip_atten_dropout,
-            allscaip_use_residual_scaling,
-            allscaip_regress_stress,
-            allscaip_dataset_list,
-            allscaip_use_chunked_graph,
-            allscaip_graph_chunk_size,
-            allscaip_knn_use_low_mem,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-
-    elif mpnn_type == "UMA":
-        assert radius is not None, "UMA requires radius input."
-        assert max_neighbours is not None, "UMA requires max_neighbours input."
-        assert max_ell is not None, "UMA requires max_ell input."
-        assert num_radial is not None, "UMA requires num_radial input."
-        model = UMAStack(
-            "inv_node_feat, equiv_node_feat, edge_index",
-            "inv_node_feat, edge_index",
-            radius,
-            max_neighbours,
-            max_ell,
-            num_radial,
-            uma_mmax,
-            uma_grid_resolution,
-            uma_edge_channels,
-            uma_hidden_channels,
-            uma_norm_type,
-            uma_ff_type,
-            uma_use_chg_spin,
-            uma_max_num_elements,
-            uma_variant,
-            uma_num_experts,
-            uma_moe_dropout,
-            uma_use_composition_embedding,
-            periodic_boundary_conditions,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            uma_equivariant_vector_head=uma_equivariant_vector_head,
-            uma_vector_head_index=uma_vector_head_index,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-
-    elif mpnn_type == "PhiSNet":
-        # hidden_dim is the number of feature channels, num_conv_layers the number of modular blocks,
-        # max_ell the feature degree, radius the cutoff in Angstrom
-        model = PhiSNetStack(
-            "inv_node_feat, equiv_node_feat, edge_index, edge_rbf, edge_sph",
-            "inv_node_feat, equiv_node_feat, edge_index, edge_rbf, edge_sph",
-            edge_dim,
-            num_radial,
-            radius,
-            max_ell,
-            phisnet_graph,
-            phisnet_rbf_initial_gamma,
-            phisnet_num_residual_pre_x,
-            phisnet_num_residual_post_x,
-            phisnet_num_residual_pre_vi,
-            phisnet_num_residual_pre_vj,
-            phisnet_num_residual_post_v,
-            phisnet_num_residual_output,
-            periodic_boundary_conditions,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            max_nodes=max_nodes,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-
-    elif mpnn_type in ("DeepDFTSchNet", "DeepDFTPaiNN"):
-        # the DeepDFT atom models: hidden_dim is the node state size, num_conv_layers the number of
-        # interaction steps, radius the cutoff in Angstrom; num_radial is the number of sinc functions
-        # of DeepDFTPaiNN, and deepdft_gaussian_step sets the Gaussians of DeepDFTSchNet
-        common_args = dict(
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            max_nodes=max_nodes,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-        )
-        base_args = (
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-        )
-        if mpnn_type == "DeepDFTSchNet":
-            model = DeepDFTSchNetStack(
-                "inv_node_feat, equiv_node_feat, edges, edge_state, edges_distance",
-                "inv_node_feat, equiv_node_feat, edges, edge_state, edges_distance",
-                edge_dim,
-                radius,
-                deepdft_gaussian_step,
-                deepdft_graph,
-                periodic_boundary_conditions,
-                *base_args,
-                **common_args,
-            )
-        else:
-            model = DeepDFTPaiNNStack(
-                "inv_node_feat, equiv_node_feat, edges, edge_state, edges_diff, edges_distance",
-                "inv_node_feat, equiv_node_feat, edges, edge_state, edges_diff, edges_distance",
-                edge_dim,
-                num_radial,
-                radius,
-                deepdft_graph,
-                periodic_boundary_conditions,
-                *base_args,
-                **common_args,
-            )
-
-    elif mpnn_type == "HeteroGIN":
-        model = HeteroGINStack(
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_dim=graph_attr_dim,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            hetero_pooling_mode=hetero_pooling_mode,
-            node_target_type=node_target_type,
-            share_relation_weights=share_relation_weights,
-            metadata=metadata,
-            node_input_dims=node_input_dims,
-            attn_only=attn_only,
-            attn_node_types=attn_node_types,
-            structural_encoding=structural_encoding,
-        )
-
-    elif mpnn_type == "HeteroSAGE":
-        model = HeteroSAGEStack(
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_dim=graph_attr_dim,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            hetero_pooling_mode=hetero_pooling_mode,
-            node_target_type=node_target_type,
-            share_relation_weights=share_relation_weights,
-            metadata=metadata,
-            node_input_dims=node_input_dims,
-            attn_only=attn_only,
-            attn_node_types=attn_node_types,
-            structural_encoding=structural_encoding,
-        )
-
-    elif mpnn_type == "HeteroGAT":
-        heads = 6
-        negative_slope = 0.05
-        model = HeteroGATStack(
-            heads,
-            negative_slope,
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_dim=graph_attr_dim,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            hetero_pooling_mode=hetero_pooling_mode,
-            node_target_type=node_target_type,
-            share_relation_weights=share_relation_weights,
-            metadata=metadata,
-            node_input_dims=node_input_dims,
-            attn_only=attn_only,
-            attn_node_types=attn_node_types,
-            structural_encoding=structural_encoding,
-        )
-
-    elif mpnn_type == "HeteroPNA":
-        assert pna_deg is not None, "HeteroPNA requires degree input."
-        model = HeteroPNAStack(
-            pna_deg,
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_dim=graph_attr_dim,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            hetero_pooling_mode=hetero_pooling_mode,
-            node_target_type=node_target_type,
-            share_relation_weights=share_relation_weights,
-            metadata=metadata,
-            node_input_dims=node_input_dims,
-            attn_only=attn_only,
-            attn_node_types=attn_node_types,
-            structural_encoding=structural_encoding,
-        )
-
-    elif mpnn_type == "HeteroRGAT":
-        model = HeteroRGATStack(
-            hetero_attention_heads,
-            hetero_attention_negative_slope,
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_dim=graph_attr_dim,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            hetero_pooling_mode=hetero_pooling_mode,
-            node_target_type=node_target_type,
-            share_relation_weights=share_relation_weights,
-            metadata=metadata,
-            node_input_dims=node_input_dims,
-            attn_only=attn_only,
-            attn_node_types=attn_node_types,
-            structural_encoding=structural_encoding,
-        )
-    elif mpnn_type == "HeteroHGT":
-        model = HeteroHGTStack(
-            hetero_attention_heads,
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_dim=graph_attr_dim,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            hetero_pooling_mode=hetero_pooling_mode,
-            node_target_type=node_target_type,
-            share_relation_weights=share_relation_weights,
-            metadata=metadata,
-            node_input_dims=node_input_dims,
-            attn_only=attn_only,
-            attn_node_types=attn_node_types,
-            structural_encoding=structural_encoding,
-        )
-    elif mpnn_type == "HeteroHEAT":
-        model = HeteroHEATStack(
-            hetero_attention_heads,
-            hetero_edge_type_emb_dim,
-            hetero_edge_attr_emb_dim,
-            edge_dim,
-            input_dim,
-            hidden_dim,
-            output_dim,
-            pe_dim,
-            global_attn_engine,
-            global_attn_type,
-            global_attn_heads,
-            output_type,
-            output_heads,
-            activation_function,
-            loss_function_type,
-            equivariance,
-            loss_weights=task_weights,
-            freeze_conv=freeze_conv,
-            initial_bias=initial_bias,
-            num_conv_layers=num_conv_layers,
-            num_nodes=num_nodes,
-            graph_pooling=graph_pooling,
-            use_graph_attr_conditioning=use_graph_attr_conditioning,
-            graph_attr_dim=graph_attr_dim,
-            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
-            hetero_pooling_mode=hetero_pooling_mode,
-            node_target_type=node_target_type,
-            share_relation_weights=share_relation_weights,
-            metadata=metadata,
-            node_input_dims=node_input_dims,
-            attn_only=attn_only,
-            attn_node_types=attn_node_types,
-            structural_encoding=structural_encoding,
-        )
-
-    else:
-        raise ValueError("Unknown mpnn_type: {0}".format(mpnn_type))
+    model = get_model_builder(mpnn_type)(params)
 
     model.configure_input_feature_encoders(input_node_encodings)
     if use_graph_attr_conditioning and graph_attr_dim is not None:

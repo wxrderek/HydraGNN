@@ -15,7 +15,7 @@ import math
 import torch
 from torch import nn
 
-from hydragnn.utils.model.deepdft.layers import (
+from hydragnn.models.backends.deepdft.layers import (
     MessageSum,
     PaiNNInteractionOneWay,
     PaiNNUpdate,

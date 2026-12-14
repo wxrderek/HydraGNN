@@ -22,7 +22,7 @@ A comprehensive guide to using HydraGNN for distributed graph neural network tra
 HydraGNN is a distributed PyTorch implementation of multi-headed graph convolutional neural networks designed for supercomputing environments. It provides:
 
 - **Multi-headed Prediction**: Support for both graph-level and node-level property prediction
-- **Distributed Data Parallelism**: Scalable training across multiple nodes and GPUs
+- **Distributed Data Parallelism**: Scalable training across multiple nodes and GPUs (including support for OLCF Frontier and Lux)
 - **Multiple Architectures**: Various GNN architectures (PNA, EGNN, CGCNN, etc.)
 - **Advanced Features**: Global attention, geometric equivariance, and multi-dataset training
 
@@ -30,7 +30,7 @@ HydraGNN is a distributed PyTorch implementation of multi-headed graph convoluti
 
 - Train on molecular and materials datasets with millions of samples
 - Handle multiple datasets simultaneously with different data distributions
-- Scale to hundreds of GPUs using MPI and distributed computing frameworks
+- Scale to hundreds of GPUs using MPI and distributed computing frameworks (optimized for OLCF Frontier and Lux)
 - Support various data formats including ADIOS2 for high-performance I/O
 - Flexible configuration system for rapid prototyping and experimentation
 - Learn on heterogeneous graphs with typed nodes and relations
@@ -113,11 +113,11 @@ Legacy-checkpoint compatibility is a separate issue.
 ```bash
 ./install_dependencies.sh
 ```
-This script installs the following requirements in order:
-- `requirements-base.txt`: Core Python dependencies for HydraGNN
-- `requirements-torch.txt`: PyTorch and related dependencies
-- `requirements-pyg.txt`: PyTorch Geometric and extensions
-- `requirements-specific-models.txt`: Dependencies used by supported model backbones
+This script installs pinned PyTorch, then HydraGNN in editable mode (core
+dependencies include PyTorch Geometric and its compiled extensions), then
+these `pyproject.toml` extras:
+- `torch`: pinned PyTorch and torchvision
+- `uma`: dependencies used by the vendored UMA backbone
 
 You can also install development or optional dependencies:
 ```bash
@@ -137,17 +137,18 @@ You can also install development or optional dependencies:
 Unknown dependency-group names are rejected.
 
 #### Manual Installation (Advanced)
-If you prefer, you can install requirements manually:
+If you prefer, you can install the extras manually:
 ```bash
-pip install --no-build-isolation -v -r requirements-base.txt
-pip install --no-build-isolation -v -r requirements-torch.txt
-pip install --no-build-isolation -v -r requirements-pyg.txt
+pip install torch==2.13.0 torchvision==0.28.0
+pip install --no-build-isolation -e ".[torch]" \
+  -f https://data.pyg.org/whl/torch-2.13.0+cpu.html
+pip install -e ".[uma]"
 # For development tools (optional)
-pip install --no-build-isolation -v -r requirements-dev.txt
+pip install -e ".[dev]"
 # For DeepSpeed support (optional)
-pip install --no-build-isolation -v -r requirements-deepspeed.txt
+pip install -e ".[deepspeed]"
 # For additional optional features
-pip install --no-build-isolation -v -r requirements-optional.txt
+pip install -e ".[optional]"
 ```
 
 #### Building pyg-lib from source
@@ -209,7 +210,7 @@ Tested installation scripts are organized by facility and system under
 - **Perlmutter** (NVIDIA A100; CUDA 13.0 and PyTorch 2.14 by default)
 - **Andes** (CPU)
 
-Use the facility installer instead of `requirements-torch.txt` when preparing
+Use the facility installer instead of the `torch` extra when preparing
 an accelerator-specific environment. The facility scripts select wheels or
 framework modules compatible with that system. In particular, the Frontier
 ROCm 7.2 installer selects PyTorch 2.14 and torchvision 0.29 from the ROCm 7.2
@@ -272,7 +273,7 @@ named variables, normalizing features, or regenerating descriptors.
 **ADIOS2 Format**: High-performance binary format for large datasets
 ```python
 # Loading ADIOS datasets
-from hydragnn.utils.datasets.adiosdataset import AdiosDataset
+from hydragnn.data.adiosdataset import AdiosDataset
 dataset = AdiosDataset(filename, "trainset", comm)
 ```
 
@@ -364,11 +365,11 @@ sample = Data(
 #### Data Serialization for Performance
 
 ```python
-from hydragnn.utils.input_config_parsing.variable_schema import (
+from hydragnn.config.variable_schema import (
     parse_variable_schema,
     prepare_data_from_schema,
 )
-from hydragnn.utils.datasets.serializeddataset import SerializedWriter
+from hydragnn.data.serializeddataset import SerializedWriter
 
 # Compile named source attributes before writing a training-ready artifact.
 schema = parse_variable_schema(config["Variables"])
@@ -923,7 +924,7 @@ model = create_model_config(
 )
 
 # Print model architecture
-from hydragnn.utils.model import print_model
+from hydragnn.models.utils import print_model
 print_model(model)
 ```
 
@@ -939,7 +940,7 @@ HydraGNN is designed for large-scale distributed computing environments.
 
 ```python
 from mpi4py import MPI
-from hydragnn.utils.datasets.adiosdataset import AdiosDataset
+from hydragnn.data.adiosdataset import AdiosDataset
 
 # Initialize MPI communicator
 comm = MPI.COMM_WORLD
@@ -966,7 +967,7 @@ dataset = AdiosDataset(filename, "trainset", comm, **opt)
 #### Writing Large Datasets
 
 ```python
-from hydragnn.utils.datasets.adiosdataset import AdiosWriter
+from hydragnn.data.adiosdataset import AdiosWriter
 
 # Create ADIOS writer for large datasets
 writer = AdiosWriter(filename, comm)
@@ -1072,7 +1073,7 @@ HydraGNN provides a complete training pipeline with extensive configuration opti
 import hydragnn
 
 # Initialize distributed execution before constructing the distributed model.
-world_size, rank = hydragnn.utils.distributed.setup_ddp()
+world_size, rank = hydragnn.distributed.setup_ddp()
 ```
 
 #### MPI Execution
@@ -1213,6 +1214,13 @@ data conventions, charge/spin conditioning, auxiliary targets, and HPO.
 Its FSDP2 experiment is a memory diagnostic, not a supported Hessian-training
 mode; see the [FSDP notes](#fsdp-fully-sharded-data-parallel-integration).
 
+A `stress` term with `prediction: {"operator": "gradient_per_volume", "of":
+"energy", "with_respect_to": "strain"}` additionally penalizes the stress
+obtained by differentiating energy with respect to symmetric cell strain and
+dividing by cell volume. Stress training requires full `3 x 3` reference
+tensors in `data.stress` and non-singular cells in `data.cell`; stresses use
+eV/Å³ with tension positive.
+
 Categorical handling is configured on each scalar node input. For example,
 atomic numbers can use a learned embedding:
 
@@ -1275,6 +1283,30 @@ hydragnn.train.train_validate_test(
 )
 ```
 
+#### Command-Line Training
+
+`hydragnn train --inputfile config.json --dataset path/to/data.bp` trains on a
+dataset written by an example script with `--preonly`. The example training
+scripts share the same pipeline (`hydragnn/cli.py`).
+
+Heterogeneous datasets (`HeteroData` samples) are detected automatically:
+`run_training` passes the graph metadata to the model and computes the
+`HeteroPNA` degree histograms.
+
+Scripts that need more control call `cli.run_training` with hooks:
+
+- `variables=False`: skips compiling `Variables` for samples already in model
+  format (always skipped for heterogeneous data).
+- `loader_transform`: wraps each data loader (for example, a batch adapter).
+- `model_wrapper(model, config)`: wraps the model before DDP.
+- `deferred_loss_provider`: name of a loss computed outside the model.
+- `find_unused_parameters`: passed to DDP.
+- `before_train(model, optimizer, loaders, config)`: runs before training; a
+  truthy return skips training and saving.
+- `after_train(model)`: runs before the model is saved.
+
+See `examples/opf/train_opf_*.py` for examples.
+
 #### Custom Training Loop
 
 ```python
@@ -1301,7 +1333,7 @@ train_validate_test(
 #### Saving Models
 
 ```python
-from hydragnn.utils.model import save_model
+from hydragnn.models.utils import save_model
 
 # Save model and optimizer state
 save_model(model, optimizer, log_name)
@@ -1310,7 +1342,7 @@ save_model(model, optimizer, log_name)
 #### Loading Pre-trained Models
 
 ```python
-from hydragnn.utils.model import load_existing_model_config
+from hydragnn.models.utils import load_existing_model_config
 
 # Load existing model
 load_existing_model_config(model, config["Training"], optimizer=optimizer)
@@ -1358,10 +1390,11 @@ load_existing_model_config(model, config["Training"], optimizer=optimizer)
 
 #### Running with DeepSpeed
 
-Initialize the model and optimizer with `deepspeed.initialize`, then pass the
-resulting engine and explicit loaders to `train_validate_test` with
-`use_deepspeed=True`. See `examples/ogb/train_gap.py` for the complete setup;
-HydraGNN no longer hides this initialization inside a convenience wrapper.
+Call `hydragnn.distributed.setup_ddp(use_deepspeed=True)` and pass
+`use_deepspeed=True` to `distributed_model_wrapper`, `load_existing_model_config`,
+`train_validate_test`, and `save_model`. `hydragnn.cli.setup_run` and
+`hydragnn.cli.run_training` accept the same flag; see
+`examples/ogb/train_gap.py --use_deepspeed`.
 
 ### Infrequent synchronization with post-local SGD
 
@@ -1456,7 +1489,7 @@ Pass the full configuration to the distributed wrapper so it can configure the
 DDP communication hook before checkpoint loading:
 
 ```python
-model, optimizer = hydragnn.utils.distributed.distributed_model_wrapper(
+model, optimizer = hydragnn.distributed.distributed_model_wrapper(
     model, optimizer, verbosity, config=config
 )
 ```
@@ -1551,7 +1584,7 @@ python examples/multibranch/train.py \
 
 ### Hyperparameter Optimization
 
-HydraGNN supports HPO through **DeepHyper** (distributed, scalable) and **Optuna** (TPE, random, CMA-ES samplers). Both are optional dependencies (see `requirements-optional.txt`).
+HydraGNN supports HPO through **DeepHyper** (distributed, scalable) and **Optuna** (TPE, random, CMA-ES samplers). Both are optional dependencies (see the `optional` extra in `pyproject.toml`).
 
 #### DeepHyper
 
@@ -1730,7 +1763,7 @@ Key features:
 cd examples/multibranch
 
 # Run with SLURM on HPC systems
-sbatch SC25-multibranch-omnistat.sh
+sbatch scripts/hpc/olcf/frontier/jobs/SC25-multibranch-omnistat.sh
 ```
 
 Features:
@@ -1928,7 +1961,7 @@ opt = {"preload": True, "shmem": True}
 **Solutions**:
 ```python
 # Update configuration with defaults for missing fields
-from hydragnn.utils.input_config_parsing.config_utils import update_config
+from hydragnn.config.config_utils import update_config
 update_config(config, train_loader, val_loader, test_loader)
 
 # Check required fields
@@ -1952,7 +1985,7 @@ for field in required_fields:
 #### Memory Profiling
 
 ```python
-from hydragnn.utils.distributed import print_peak_memory
+from hydragnn.distributed import print_peak_memory
 
 # Monitor memory usage
 print_peak_memory(verbosity_level, "After model creation")

@@ -34,7 +34,7 @@ from multiprocessing import Pool
 import numpy as np
 import pandas as pd
 
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+from hydragnn.data.pickledataset import SimplePickleDataset
 from utils.add_overlap import unfold_stored_matrix, ground_truth_metrics
 from utils import triangular_side
 

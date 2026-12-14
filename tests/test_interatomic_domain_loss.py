@@ -308,7 +308,7 @@ def test_prediction_target_pairs_follow_active_task_names(disabled, expected):
 
 
 def test_test_sampling_uses_active_interatomic_tasks(monkeypatch):
-    workflow = importlib.import_module("hydragnn.train.train_validate_test")
+    workflow = importlib.import_module("hydragnn.train.loops")
     monkeypatch.setattr(
         workflow, "iterate_tqdm", lambda iterator, *args, **kwargs: iterator
     )
@@ -371,7 +371,7 @@ def test_wrapper_exposes_active_term_metadata_to_training_loop():
 
 
 def test_interatomic_provider_enables_unused_parameter_detection(monkeypatch):
-    distributed = importlib.import_module("hydragnn.utils.distributed.distributed")
+    distributed = importlib.import_module("hydragnn.distributed.distributed")
     model = InteratomicPotentialDomainLoss(EnergyModel(), _config())
     captured = {}
 

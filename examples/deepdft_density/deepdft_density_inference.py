@@ -45,7 +45,7 @@ from hydragnn.decoders.deepdft.model import (
     true_density_at_points,
 )
 from hydragnn.domain_losses.electron_density import load_basis_table
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+from hydragnn.data.pickledataset import SimplePickleDataset
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'qmugs'))

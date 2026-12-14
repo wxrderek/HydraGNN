@@ -18,7 +18,7 @@ from rdkit import RDLogger
 RDLogger.DisableLog('rdApp.*')
 
 import hydragnn
-import hydragnn.utils.model
+import hydragnn.models.utils
 import hydragnn.utils.print
 from hydragnn.utils.print.print_utils import log
 
@@ -1258,7 +1258,7 @@ def main(
         def _find_testset_indices(basedir: str, var_config):
             '''find global pickle indices for selected test-set conformers'''
 
-            from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+            from hydragnn.data.pickledataset import SimplePickleDataset
 
             target_keys = {_record_key(record) for record in selected_records}
             found_indices = {}
@@ -1323,7 +1323,7 @@ def main(
             log("[WARNING] No selected conformers were found in the testset pickle files", rank=0)
             return []
 
-        from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+        from hydragnn.data.pickledataset import SimplePickleDataset
         selected_dataset = SimplePickleDataset(
             basedir=basedir,
             label="testset",
@@ -1355,7 +1355,7 @@ def main(
         if log_name == "":
             log_name = "QMugs_figs"
         hydragnn.utils.print.setup_log(log_name)
-        writer = hydragnn.utils.model.get_summary_writer(log_name)
+        writer = hydragnn.models.utils.get_summary_writer(log_name)
         log("Command: {0}\n".format(" ".join([x for x in sys.argv])), rank=0)
 
     if dataset is not None:

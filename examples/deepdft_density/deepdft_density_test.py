@@ -22,7 +22,7 @@ import torch
 import psi4
 from torch_geometric.data import Batch
 
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
+from hydragnn.data.pickledataset import SimplePickleDataset
 from hydragnn.models.create import create_model
 from hydragnn.decoders import DeepDFTDensityModel
 from hydragnn.decoders.deepdft.model import (
@@ -32,7 +32,7 @@ from hydragnn.decoders.deepdft.model import (
     true_density_at_points,
 )
 from hydragnn.domain_losses.electron_density import load_basis_table
-from hydragnn.utils.model.deepdft.layers import BOHR_IN_ANGSTROM, pairs_within_cutoff
+from hydragnn.models.backends.deepdft.layers import BOHR_IN_ANGSTROM, pairs_within_cutoff
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))

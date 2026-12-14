@@ -37,8 +37,8 @@ from torch_geometric.data import Batch
 from hydragnn.decoders.phisnet.model import PSI4_POSITION, PhiSNetMatrixModel
 from hydragnn.domain_losses.interatomic import InteratomicPotentialDomainLoss
 from hydragnn.models.create import create_model
-from hydragnn.utils.datasets.pickledataset import SimplePickleDataset
-from hydragnn.utils.model.phisnet.layers import BOHR_IN_ANGSTROM, spherical_harmonics
+from hydragnn.data.pickledataset import SimplePickleDataset
+from hydragnn.models.backends.phisnet.layers import BOHR_IN_ANGSTROM, spherical_harmonics
 
 WORKING_DTYPE = torch.float64
 EXAMPLE_DIR = os.path.dirname(os.path.abspath(__file__))

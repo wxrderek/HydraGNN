@@ -30,6 +30,7 @@ The following are goals for the HydraGNN module itself which specificlaly benefi
 - concatenation and attention based global graph pooling.
 - support for custom loss functions
 - support for postprocessing for supervision on downstream tasks
+- the PhiSNet backbone (`mpnn_type: "PhiSNet"`) and its equivariant matrix head, added 2026-11-19; the head targets the full matrix only, the delta target is ignored for now (2026-11-20); since 2026-11-20 the head is wired into the training and inference scripts, see "PhiSNet backbone and matrix head" in `README.md`
 
 ---
 
@@ -49,12 +50,18 @@ The setup of this directory is as follows:
     - `qmugs_densmat_dcc.sh`: training with the dense head
     - `qmugs_schur_dcc.sh`: training with the Schur decoder
     - `qmugs_add_overlap_dcc.sh`: adds the overlap matrix and the number of electrons to an existing pickle dataset
+    - `qmugs_nested_pre_dcc.sh`: preprocessing of the seven nested datasets (`--nested_split`), one per array index
+    - `qmugs_check_nested_dcc.sh`: checks of the nested datasets, runs `utils/check_nested_split.py`
+    - `backup_work_dcc.sh`: backup of /work to `/hpc/group/youlab/xw262/work_backup/`
     - `qmugs_inference_dcc.sh`: inference with a dense head model
     - `qmugs_schur_inference_dcc.sh`: inference with a Schur decoder model
     - `qmugs_figs_dcc.sh`: figures from a finished dense head inference run
     - `qmugs_schur_figs_dcc.sh`: figures from a finished inference run, Schur or dense, configured only through environment variables
     - `qmugs_schur_trace_test_dcc.sh`: unit tests of the Schur decoder trace normalization
     - `qmugs_composite_loss_test_dcc.sh`: unit tests of the composite loss terms
+    - `qmugs_phisnet_test_dcc.sh`: unit tests of the PhiSNet backbone and matrix head, then the two tests above for regression
+    - `qmugs_phisnet_dcc.sh`: training with the PhiSNet backbone and matrix head (`qmugs_phisnet.json`)
+    - `qmugs_phisnet_inference_dcc.sh`: inference with a PhiSNet matrix head model
     - `mpi_rank_env.sh`: per-rank environment shim used by `mpirun`
     - `test.sh`: test for environment and package setup
 - `schur_long/`: the 400-epoch Schur decoder run and its evaluation (not tracked by git; `examples/qmugs/.gitignore`)
@@ -74,9 +81,19 @@ The setup of this directory is as follows:
     - `eval_best.sh`: submits the evaluation of the best checkpoint of a Schur trial campaign, its figures and its downstream evaluation
     - `figs_after.sh`: submits the figures of one evaluation job, to start once it has succeeded
     - `downstream.sh`: submits the downstream evaluation (electron density, dipole moment) of one Schur checkpoint on the 186-conformer test subset
+- `density_loss/`: cost runs of the electron density loss terms, reused for the pointwise loss
+    - `REPORT-2026-11-06.md`: V0 to V5 checks and cost; since 2026-11-19 also the decision to use `density_afe` only and the MD17 results with it
+    - `make_configs.py`, `schur_reference.json`, `schur_density.json`: the cost-run configs, `density_afe` only
+    - `run_v5.sh`: the cost runs
+- `neighbour_cap/`: test of the nearest 7 neighbour graph against the old capped graph on the QMugs and MD17 baselines
+    - `REPORT-2026-11-21.md`: QMugs results; the MD17 results are in `examples/md17_densmat/neighbour_cap/`
+    - `RESUME.md`: restart card and job history
+    - `submit_baselines.sh`, `eval_after_dense.sh`: launchers of the 8 runs and the dense evaluations
+    - `summarize.py`: tables of both reports, with the check of identical test and downstream conformers
+- `phisnet/REPORT-2026-11-20.md`: implementation and verification of the PhiSNet backbone and matrix head (moved from `logs/phisnet/` 2026-11-21)
 - `slurm_output/`: SLURM logs, one subdirectory per job type, see its `README.md`
 - `utils/`: utility functions, including data loading, pre/postprocessing
-    - `download_data.json`: configuration for data download (WILL NOT MODIFY FURTHER)
+    - `download_data.json`: configuration for data download (WILL NOT MODIFY FURTHER); the one exception is the `qmugs_data_dir` key added 2026-10-29, the raw data directory on /cwork, see "Raw data location" in `README.md`
     - `download_data.py`: python script for data download and parsing (WILL NOT MODIFY FURTHER)
     - `download_data.sh`: shell script for data download (WILL NOT MODIFY FURTHER)
     - `utils.py`: utility functions, including
@@ -84,6 +101,7 @@ The setup of this directory is as follows:
         - density matrix masking
     - `inference_utils.py`: utility functions for inference specifically
     - `add_overlap.py`: adds the overlap matrix and the number of electrons to an existing pickle dataset, with ground-truth checks
+    - `check_nested_split.py`: checks of the nested datasets (split record, samples, electron counts, nesting)
 - `eda/densmat_eda.json`: density matrix sizes per molecule, read by preprocessing with a size cap (copied back from the archive 2026-10-21)
 - `qmugs.py`: classes for QMugs dataset integration with HydraGNN
     - `QMugsDataset`: class representing loaded subset of QMugs dataset, with functions for loading
@@ -91,15 +109,18 @@ The setup of this directory is as follows:
     -  various helper functions for internal use in the two classes
 - `qmugs_densmat_train.py`: script to either preprocess QMugs data for training, or run HydraGNN training on preprocessed data
 - `qmugs_densmat_inference.py`: script to run inference, dense head or Schur decoder
+- `promolecular_baseline.py`: scores the stored promolecular matrices as a prediction, with the metrics of `QMugsInference`; any dataset in the QMugs layout (moved here from `examples/md17_densmat/utils/` on 2026-11-19)
 - `schur_trace_test.py`: unit tests of the Schur decoder trace normalization, CPU float64
 - `composite_loss_test.py`: unit tests of the composite loss terms in `hydragnn/domain_losses/`, CPU float64
+- `phisnet_test.py`: unit tests of the PhiSNet backbone (`hydragnn/models/PhiSNetStack.py`) and matrix head (`hydragnn/decoders/phisnet/`), CPU float64, including equivalence with the reference code in `references/phisnet/`
 - `figs.py`: script to run figure plotting given a previous inference run
 - `qmugs_densmat.json`: configuration file for the dense head
 - `qmugs_schur.json`: configuration file for the Schur decoder
+- `qmugs_phisnet.json`: configuration file for the PhiSNet backbone and matrix head (not tuned)
 - `requirements.txt`: QMugs-specific dependencies
 - `README.md`: README file for devs
 
-Run outputs go to `logs/` at the repository root. `logs/baselines/README.md` lists the kept models (Schur epoch 391, dense epoch 13), their reference evaluations and the recorded train, validation and test split. Code and outputs that are no longer used were moved to `/work/xw262/HydraGNN_archive/`: EDA, the Perlmutter scripts, the sync checks and the Schur decoder unit tests on 2026-10-21; the loss trials, the overlap dataset checks, the old baseline evaluations and the October 2026 presentation on 2026-10-28. See its `README.md` and `MANIFEST.tsv`.
+Run outputs go to `logs/` at the repository root. `logs/baselines/README.md` lists the kept models (Schur epoch 391, dense epoch 13), their reference evaluations and the recorded train, validation and test split. Code and outputs that are no longer used were moved to `/work/xw262/HydraGNN_archive/`: EDA, the Perlmutter scripts, the sync checks and the Schur decoder unit tests on 2026-10-21; the loss trials, the overlap dataset checks, the old baseline evaluations and the October 2026 presentation on 2026-10-28; the move of the raw data to /cwork and the density loss ledger and test runs on 2026-11-19; the PhiSNet and DeepDFT smoke, pilot, profile and test runs, `phisnet_checks/`, the density loss check scripts, the copilot QMugs architecture pilots and the Nov 20 deck scripts on 2026-11-21. See its `README.md` and `MANIFEST.tsv`.
 
 ---
 

@@ -266,11 +266,61 @@ def schur_sample_inference(pretrained_model, dataset, selected_records):
     return sample_results
 
 
+def phisnet_sample_inference(pretrained_model, dataset, selected_records):
+    '''rerun a PhiSNet matrix head model on selected samples'''
+
+    # PhiSNetMatrixModel.forward already unpads to n_basis and returns totals, so nothing here adds the promolecular matrix
+    from utils import DensityMatrixDataset
+    loader = DataLoader(DensityMatrixDataset(dataset, pretrained_model.variables), batch_size=1, shuffle=False)
+    model = pretrained_model.model
+
+    sample_results = []
+    for i_sample, batch in enumerate(loader):
+        record = selected_records[i_sample]
+
+        # batch_size is one, so node-level arrays correspond to one conformer
+        positions_angstrom = batch.pos.detach().cpu().numpy().astype(np.float64) # (n_atoms, 3)
+        atomic_numbers = batch.atomic_numbers.detach().cpu().numpy().reshape(-1).astype(int) # (n_atoms,)
+        wfn_path = str(_batch_attr_value(batch=batch, name="wfn_path")) if hasattr(batch, "wfn_path") else None
+        promolecular_path = None
+        if hasattr(batch, "promolecular_density_matrix_path"):
+            promolecular_path = str(_batch_attr_value(batch=batch, name="promolecular_density_matrix_path"))
+
+        batch = batch.to(pretrained_model.device)
+        dim = int(batch.density_matrix_dim.reshape(-1)[0].item())
+        with torch.no_grad():
+            with pretrained_model.autocast_ctx:
+                pred = model(batch)
+
+        pred_mat = pred["D_hat"][0].detach().cpu().numpy().astype(np.float64) # (n_basis, n_basis)
+        true_mat = pred["D"][0].detach().cpu().numpy().astype(np.float64) # (n_basis, n_basis)
+        assert pred_mat.shape == (dim, dim) and true_mat.shape == (dim, dim)
+        if not np.all(np.isfinite(pred_mat)):
+            log(f"[WARNING] Non-finite PhiSNet head prediction for {_sample_base_name(record)}; "
+                "left out of the sampled figures", rank=0)
+            continue
+
+        sample_results.append({
+            "record": record,
+            "pred_matrix": pred_mat,
+            "true_matrix": true_mat,
+            "mask": None,
+            "positions_angstrom": positions_angstrom,
+            "atomic_numbers": atomic_numbers,
+            "wfn_path": wfn_path,
+            "promolecular_density_matrix_path": promolecular_path,
+        })
+
+    return sample_results
+
+
 def sample_inference(pretrained_model, dataset, selected_records, artifacts_dir: str = None):
     '''rerun inference on a small selected dataset and return unpadded matrices'''
 
     if getattr(pretrained_model, "is_schur", False):
         return schur_sample_inference(pretrained_model, dataset, selected_records)
+    if getattr(pretrained_model, "is_phisnet_head", False):
+        return phisnet_sample_inference(pretrained_model, dataset, selected_records)
 
     # output_dim is N_pad ** 2 for the full head, or T(N_pad) for the upper-triangle head
     var_config = pretrained_model.config["NeuralNetwork"]["Variables_of_interest"]

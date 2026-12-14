@@ -9,6 +9,7 @@
   - On 2026-10-21, every log of a run that is no longer used was moved to `/work/xw262/HydraGNN_archive/`. Its `slurm_output_README-2026-10-16.md` is the complete per-job index from before that move, and `MANIFEST.tsv` gives each log's new path.
   - The archived job types are Perlmutter, pre-sync dense and Schur, sync checks, decomposition and decoder tests, EDA, scan and inspect_ckpt.
   - On 2026-10-28, the logs of the loss trials (segments, evaluations, figures, dense trials), of the overlap dataset build and checks, and of the old baseline evaluations (W-FR-e391, W-DS-e391, D1, D2) were moved to the same archive, topics `loss_trials/`, `overlap_data/` and `schur_long_evaluation/`.
+  - On 2026-11-19, the logs of the raw data move to /cwork (`move_raw/`), of the preprocessing equivalence check, of the first nested check and of the four older backups went to the archive topic `work_purge_2026-10/`, and the density loss logs to `density_loss/`.
 
 ---
 
@@ -19,7 +20,10 @@
 | `train/` | `qmugs_densmat_dcc.sh` (`train-job-`) | dense-head training (`qmugs_densmat_train.py`) |
 | `schur_train/` | `qmugs_schur_dcc.sh` | Schur-decoder training (`qmugs_densmat_train.py` with `qmugs_schur.json`); empty |
 | `schur_long/` | `schur_long/run_segment.sh` (`segment-`) | segments of the 400-epoch Schur run; see `schur_long/README.md` |
-| `dataload/` | `qmugs_pre_dcc.sh` (`dataload-job-`), `qmugs_schur_pre_dcc.sh` (`schur-dataload-job-`) | preprocessing (`--preonly`); empty |
+| `dataload/` | `qmugs_pre_dcc.sh` (`dataload-job-`), `qmugs_schur_pre_dcc.sh` (`schur-dataload-job-`), `qmugs_nested_pre_dcc.sh` (`nested-dataload-job-`), `qmugs_check_nested_dcc.sh` (`check-nested-job-`) | preprocessing (`--preonly`) and checks of the nested datasets; empty |
+| `backup/` | `backup_work_dcc.sh` (`backup-job-`) | backup of /work to `/hpc/group/youlab/xw262/work_backup/`; empty |
+| `phisnet/` | `qmugs_phisnet_test_dcc.sh` (`phisnet-test-job-`), `phisnet_checks/run_checks_dcc.sh` (`phisnet-checks-job-`), `qmugs_phisnet_dcc.sh` (`phisnet-train-job-`), `qmugs_phisnet_inference_dcc.sh` (`phisnet-inference-job-`) | PhiSNet unit tests, temporary checks and profile; ledger `logs/phisnet/jobs.tsv`; the logs up to 2026-11-20 are in `/work/xw262/HydraGNN_archive/phisnet_development/slurm_output/qmugs/` |
+| `density_loss/` | `density_loss/run_v5.sh` (`v5-job-`); formerly `check_density_loss.sh` (`check-job-`), archived | checks and cost runs of the electron density loss terms; empty |
 | `inference/` | `qmugs_inference_dcc.sh` | `qmugs_densmat_inference.py` on dense-head models |
 | `schur_inference/` | `qmugs_schur_inference_dcc.sh` | `qmugs_densmat_inference.py` on Schur-decoder models |
 | `figs/` | `qmugs_figs_dcc.sh`, `qmugs_schur_figs_dcc.sh` (`schur-figs-job-`) | standalone figures from a finished inference run (`figs.py`); empty |

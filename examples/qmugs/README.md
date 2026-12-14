@@ -342,6 +342,111 @@ overlap-weighted error of about 0.55. The 2026-10-21 calibration on the epoch-39
 an electron count error of about -37 electrons, an overlap-weighted error of 0.388 and an
 idempotency defect of 0.546.
 
+### Raw data location
+
+`utils/download_data.json` has two directory keys:
+
+```
+"data_dir": "/work/xw262/qmugs",
+"qmugs_data_dir": "/cwork/xw262/qmugs",
+```
+
+`data_dir` is where preprocessing writes `<modelname>.pickle` and where training reads it.
+`qmugs_data_dir` is where preprocessing reads the raw QMugs files: `tarball_assignment.csv`, `wfns/`
+and `structures/` (`QMugsDataset.__init__` in `qmugs.py`). Without `qmugs_data_dir`, the raw files
+are read from `data_dir`, as before 2026-10-29. The inference scripts take the raw directory
+separately, as `QMUGS_DATA_DIR`, which defaults to `/cwork/$USER/qmugs`. It is needed only for the
+dipole and electron-density checks and for bonds in figures.
+
+**History.** The raw data was moved from `/work` to `/cwork` on 2026-10-29. Every item was checked
+for an identical file list and sizes, plus 50 sampled checksums (`logs/move-raw/verify/`). A 0.01%
+subset was then preprocessed from both locations, and the two datasets were identical in every
+sample and field, apart from the stored root of `wfn_path` (`logs/move-raw/compare_equivcheck.py`).
+Datasets preprocessed before the move store `wfn_path` under `/work`. Inference falls back to
+`QMUGS_DATA_DIR` for them and logs a warning once.
+
+**What to expect.** `/cwork` is purged after 75 days by modification time, so the raw data becomes
+purge-eligible around 2027-01-12. After that, preprocessing and the downstream inference checks need
+a re-download (URLs in `download_data.json`). Training and the matrix metrics read only the
+preprocessed datasets.
+
+**Known issue.** `qmugs.py` stores `natoms = torch.IntTensor(number of atoms)`, which is an
+uninitialized int32 tensor with one entry per atom, not the atom count. This affects every dataset
+so far. Nothing in the pipeline reads the field: inference and figures use `natoms_int`, and the
+only readers in `hydragnn/` are the EScAIP and UMA models. It is not fixed yet.
+
+### Nested datasets
+
+The default preprocessing draws its molecules with `random.sample` over the molecules below the
+size cap. Two datasets with different fractions or caps therefore share no structure: a molecule in
+the test set of one can sit in the training set of another, so results on different datasets are
+not comparable. The nested split is an opt-in alternative for building a family of datasets that
+are comparable.
+
+Every molecule ID in `tarball_assignment.csv` is sorted and shuffled once with the fixed seed (0).
+A molecule's position in that order fixes its label: positions ending in 0 to 7 (modulo 10) are
+train, 8 is validation, 9 is test. The dataset for fraction p and cap c is the set of molecules
+whose position is below p times the number of molecules (665,911) and whose density matrix size,
+from `eda/densmat_eda.json`, is at most c. Consequently:
+
+- the 1% set is contained in the 5% set, which is contained in the 10% set, at every cap;
+- the cap 500 set is contained in the cap 800 set, which is contained in the cap 1600 set, at
+  every fraction;
+- a molecule has the same label in every dataset that contains it.
+
+These datasets are not nested with `QMugs001_max800_delta_uptr_decodercmp_overlap`, which was
+drawn with the default split. The 1,608 molecules without a size entry in `eda/densmat_eda.json`
+are skipped, as in the default path.
+
+It is turned on with `--nested_split`, which `qmugs_densmat_train.py` accepts only together with
+`--preonly --streaming_preonly`, so it cannot affect a training run. The selection is
+`QMugsDataset._nested_train_val_test_ids` in `qmugs.py`. It requires `--perc_train=0.8` and a
+size cap. The SLURM script builds seven datasets, one per array index:
+
+```bash
+sbatch --array=0 scripts/dcc/qmugs_nested_pre_dcc.sh        # one dataset
+sbatch --array=1-6%2 scripts/dcc/qmugs_nested_pre_dcc.sh    # the rest, two at a time
+sbatch scripts/dcc/qmugs_check_nested_dcc.sh                # checks, see below
+```
+
+| index | dataset | fraction | cap | molecules (train / val / test) |
+|---|---|---|---|---|
+| 0 | `QMugs001_max500_delta_uptr_nested` | 0.01 | 500 | 2120 / 274 / 257 |
+| 1 | `QMugs005_max500_delta_uptr_nested` | 0.05 | 500 | 10594 / 1334 / 1341 |
+| 2 | `QMugs01_max500_delta_uptr_nested` | 0.10 | 500 | 21217 / 2646 / 2642 |
+| 3 | `QMugs001_max800_delta_uptr_nested` | 0.01 | 800 | 4964 / 617 / 609 |
+| 4 | `QMugs005_max800_delta_uptr_nested` | 0.05 | 800 | 24810 / 3099 / 3093 |
+| 5 | `QMugs01_max800_delta_uptr_nested` | 0.10 | 800 | 49647 / 6180 / 6208 |
+| 6 | `QMugs001_max1600_delta_uptr_nested` | 0.01 | 1600 | 5302 / 664 / 663 |
+
+The molecule counts were computed by calling `_nested_train_val_test_ids` on the real molecule IDs
+on 2026-10-28. Each molecule has up to three conformers.
+
+**What each dataset holds.** The same fields as a dataset from `qmugs_schur_pre_dcc.sh` with
+`SCHUR_STORE_OVERLAP=1`: the delta target as a padded upper triangle, the promolecular upper
+triangle, the overlap matrix, the number of electrons and the orbital metadata. The padding width
+is the cap. The dataset is written to `/work/$USER/qmugs/<name>.pickle` and its promolecular
+matrices to `/work/$USER/artifacts/DCC_MODEL-<name>_DATA-<name>`. `nested_split.json` inside the
+dataset folder records the definition, the counts, and every selected molecule with its position,
+label and size.
+
+**Training on them.** Set `SCHUR_MODELNAME` to the dataset name. The cap 500 and cap 800 datasets
+work with `qmugs_schur.json` as it is, since its `max_basis_dim` is 800. The cap 1600 dataset needs
+`max_basis_dim` of at least 1600 in the training config.
+
+**What to expect.** The measured 1% cap 800 default dataset is 74.7 GB, plus 21.6 GB of
+promolecular matrices. Scaling by molecule count and padded triangle size gives roughly 13, 63 and
+126 GB for the cap 500 sets, 75, 374 and 747 GB for the cap 800 sets, and 320 GB for the cap 1600
+set, plus about 460 GB of promolecular matrices in total. The old 10% cap 800 dataset took 8 hours
+on one node. `utils/check_nested_split.py`, run by `qmugs_check_nested_dcc.sh`, checks the
+following and exits 1 on any failure:
+
+- it recomputes each `nested_split.json` from its definition;
+- it reads every sample and compares the molecules with the record;
+- it compares the electron count from the stored matrices with the stored number of electrons, on
+  a few samples per split, to 1e-5;
+- it checks the nesting and the labels across all datasets present.
+
 ## Schur Decoder
 
 The Schur decoder replaces the dense output head with a sequential construction that builds the
@@ -752,6 +857,71 @@ bounded over training steps.
 
 **What to expect.** Each enabled term appears as `domain.<term>` in the `LossComponents` line.
 
+### Electron density loss terms
+
+Two further composite terms act on the electron density rather than on the matrix entries. The density is the basis
+values times the density matrix times the basis values.
+
+| term | definition |
+|---|---|
+| `density_l2` | integral of the squared density error over the integral of the squared true density, the square of the relative integrated L2 error |
+| `density_afe` | integral of the absolute density error over the number of electrons, the absolute fractional error |
+
+**Only `density_afe` is used.** Since 2026-11-06 `density_l2` is not used, but it stays available in
+`hydragnn/domain_losses/`. Its normalizing integral, of the squared true density, is dominated by the heavy-atom cores,
+so the term mostly measures core errors and dominated the loss on a fresh model. The configs in `density_loss/` and
+the example below contain `density_afe` only. Report: `density_loss/REPORT-2026-11-06.md`.
+
+```
+"loss": {
+    "enabled": true,
+    "provider": "composite",
+    "terms": [{"name": "density_afe", "weight": 0.0169}],
+    "density_matrix": {
+        "electron_density": {
+            "basis_table": "/work/xw262/HydraGNN/examples/qmugs/utils/def2-svp_shells.json",
+            "num_points": 20000,
+            "sampler_widths_bohr": [0.2, 0.7, 2.0],
+            "core_rungs": 4,
+            "seed": 0
+        }
+    }
+}
+```
+
+**How the integrals are computed.** Each conformer gets `num_points` random points, drawn from Gaussians centred on
+its atoms. Each atom has the widths in `sampler_widths_bohr`, plus `core_rungs` narrower widths. The narrowest of
+these is set by the tightest exponent of the atom's element. The integrals are estimated by importance sampling, and
+the estimates and their gradients are unbiased.
+- **Training:** new points every step.
+- **Validation and test:** the same seed for every conformer, so the values do not depend on batch order.
+- **Variance check:** the estimates have finite variance only if the widest width exceeds 1.09 bohr. The value comes
+  from the smallest exponent of def2-SVP, and the code refuses smaller widths.
+
+**Basis table.** The basis functions are evaluated in torch from `utils/def2-svp_shells.json`, written by
+`utils/make_basis_table.py`. The table holds psi4's shells per element and an angular transform fitted to psi4's own
+basis function values: p ordered z, x, y, and d as the real solid harmonics. Positions come from `data.pos` and orbitals
+from the stored orbital metadata, so every existing dataset works unchanged.
+
+**Core rungs are needed for `density_l2`.** The squared density is dominated by the heavy-atom cores. Bromine is
+all-electron in def2-SVP with a tightest exponent of 1.1e5, so its core is about 0.001 bohr wide. Without core rungs,
+6 to 20 % of conformers had estimates more than 3 standard errors from the exact value. With 4 core rungs this fell
+to 0.5 %.
+
+**What to expect.** Measured in `density_loss/REPORT-2026-11-06.md`, with both terms enabled at the V5 weights.
+- **Noise of one estimate:** about 3 % relative for `density_l2` and 1.6 % for `density_afe`.
+- **Speed:** 11 ms per conformer forward.
+- **Cost in training:** 2 % per epoch on 2 nodes with 64 conformers per rank, and 2.3 GB more GPU memory.
+- **Weights:** these are the loss-trial rule applied to the epoch-391 Schur model. On a fresh model `density_l2`
+  dominates the objective and slows the decrease of the entrywise loss over the first epochs.
+
+**Inference metric.** The inference metric `electron_density_absolute_fractional_error` agrees with `density_afe` to
+within 6 % per conformer. `electron_density_integrated_l2_error`, computed on a 0.2 bohr cube, differs from the exact
+value by factors of 0.47 to 3.6 on molecules with Br, Cl or S, because the cube does not resolve their cores.
+
+**Tests and checks.** Check 8 of `composite_loss_test.py` covers the terms. `check_density_loss.py` held
+the checks against psi4 and against a psi4 molecular grid; it is archived in `/work/xw262/HydraGNN_archive/density_loss/code/`.
+
 ### Inference and figures
 
 `qmugs_densmat_inference.py` and `figs.py` recognise a Schur model from the `SchurDecoder` block of
@@ -809,6 +979,211 @@ as well as on synthetic matrices. The script exits nonzero if any check fails.
 
 **Archived on 2026-10-21.** `schur_decoder_test.py` and its script now live in
 `/work/xw262/HydraGNN_archive/schur_development/code/`. Copy both back to run the suite.
+
+## PhiSNet backbone and matrix head
+
+Added 2026-11-19. PhiSNet (Unke et al., NeurIPS 2021, `references/phisnet/`) is ported from the nablaDFT code (MIT
+license, `hydragnn/utils/model/phisnet/LICENSE_nablaDFT.txt`) in two parts:
+
+- **Backbone, `mpnn_type: "PhiSNet"`** (`hydragnn/models/PhiSNetStack.py`, layers in `hydragnn/utils/model/phisnet/`).
+  - It is task-agnostic.
+  - Its degree-0 atomic features are HydraGNN's node features, so graph heads (for example energy), mlp node heads,
+    the interatomic potential provider (forces), the dense head and the Schur decoder all work on it unchanged.
+- **Matrix head, `PhiSNetMatrixModel`** (`hydragnn/decoders/phisnet/`).
+  - It is a wrapper around the backbone, like `SchurDecoderModel`.
+  - It builds the density matrix block by block from equivariant pair features, so the predicted matrix rotates
+    with the molecule.
+  - Since 2026-11-20 it is wired into `qmugs_densmat_train.py`, `QMugsInference` and `figs.py`; see "Training and
+    inference with the matrix head" below.
+  - The temporary checks of 2026-11-19 (`phisnet_checks/`) were archived on 2026-11-21 to
+    `/work/xw262/HydraGNN_archive/phisnet_development/code/phisnet_checks/`.
+
+The dense head and the Schur decoder read only rotation-invariant features, on PaiNN as on PhiSNet, so their
+predicted matrix does not change when the molecule is rotated. Check C4 (`phisnet_checks/check_head.py`, job 62177048)
+measured this on CHEMBL1388109 under one random rotation:
+- **The true matrix changes by 44%** in relative Frobenius norm. An invariant prediction therefore has a relative
+  error of at least 22% in one of the two orientations.
+- **The Schur decoder's input features are invariant to 2.8e-16.** Its free-running prediction changes by only
+  2.6e-9, which is round-off amplified by the 574-step recursion.
+- **The PhiSNet head with target total is equivariant to 1.5e-15.**
+
+The 22% bound holds only for orientations far apart. Conformers in the dataset are not in random orientations
+relative to each other, and how much this matters in practice has not been measured.
+
+**Full matrix only (decision 2026-11-20).** The PhiSNet head is trained on the total density matrix only. The
+delta target is ignored for now, because the stored SAD promolecular matrix is not rotation-invariant (C4,
+`phisnet/REPORT-2026-11-20.md`): the delta target is then not an equivariant function of the geometry.
+
+### Backbone configuration (`NeuralNetwork.Architecture`)
+
+Units are Angstrom, like the rest of HydraGNN. The paper's values in bohr are converted with psi4's constant
+0.52917721067 Angstrom per bohr. The backbone logs the values it uses in both units.
+
+| key | meaning | paper value |
+|---|---|---|
+| `mpnn_type` | `"PhiSNet"` | |
+| `hidden_dim` | feature channels | 128 |
+| `num_conv_layers` | modular blocks | 5 |
+| `max_ell` | maximum feature degree, at most 5 | 4 |
+| `num_radial` | exponential Bernstein radial functions | 128 |
+| `radius` | smooth cutoff, Angstrom; radial functions are exactly zero from it on | 7.93765816005 (15 bohr) |
+| `phisnet_graph` | `"within_cutoff"` (default): every pair of atoms in a molecule closer than `radius`, built from `data.pos`; the stored `edge_index`, and so `max_neighbours`, is not used. `"stored"`: `data.edge_index`, row 1 receiving as in PyG. `"stored_reversed"` (2026-11-20): `data.edge_index` with row 0 receiving, as `PAINNStack` reads it; the capped stored graphs are not symmetric, so only this option gives PhiSNet exactly the messages of the PaiNN runs | |
+| `phisnet_rbf_initial_gamma` | initial inverse length scale of the radial functions, per Angstrom; default 0.5 per bohr = 0.944863 per Angstrom | |
+| `phisnet_num_residual_pre_x`, `_post_x`, `_pre_vi`, `_pre_vj`, `_post_v`, `_output` | residual blocks at each place of a modular block | 1 each |
+
+Notes on the configuration:
+- **The default graph avoids the neighbour cap.** Under the default `"within_cutoff"`, the backbone does not
+  have the problem of the stored graphs, where `max_neighbours` 7 drops about 30% of bonds.
+- **Activations.** Internal activations are PhiSNet's learnable generalized SiLU. `activation_function` applies
+  only to HydraGNN's MLP heads.
+- **Atomic numbers** are read from `data.atomic_numbers`, or else from `data.x[:, 0]`, and must lie between 1
+  and 86.
+- **Refusals.** The backbone raises an error for global attention, graph attribute conditioning, periodic
+  boundary conditions, edge features and conv-type node heads.
+
+### Matrix head configuration (`PhiSNetMatrixModel` arguments)
+
+| argument | meaning | default |
+|---|---|---|
+| `species_orbitals` | atomic number to the angular momentum of each shell, in psi4 order, from `utils/def2-svp_shells.json`. Each forward pass checks every atom's orbital metadata against it | required |
+| `target` | `"total"`, or `"delta"`, where the output is added to the stored promolecular matrix. **Decision 2026-11-20: only `"total"` (the full matrix) is used for now; `"delta"` is ignored.** The stored psi4 SAD matrix is not rotation-invariant (check C4: under one rotation it changes by 21% relative Frobenius norm), so with `"delta"` the prediction is not exactly equivariant | `"total"` |
+| `loss` | `"entrywise"`: per molecule, the mean of the elementwise `loss_function_type` (mae or mse) over all entries, averaged over molecules, as the Schur decoder's `per_entry` schedule. `"frobenius"`: per molecule, the sum of squared entry errors, averaged over molecules, as in the paper | `"entrywise"` |
+| `trace_normalization` | scale the total to the number of electrons, with the Schur decoder's `trace_normalize`; requires `target="delta"`, since the zero-initialized output layers make the first total prediction the zero matrix | false |
+| `num_residual_pc`, `_pn`, `_ii`, `_ij`, `_full_ii`, `_full_ij` | residual blocks of the head | 1, 1, 1, 1, 2, 2 |
+| `triplet_chunk_size` | the pair features sum over every triplet of atoms, literally as in the reference, in chunks of this many triplets; affects memory only | 200000 |
+
+Behaviour of the head:
+- **Output.** The forward pass returns the same dict as the Schur decoder (`graph_index`, `D_hat` as totals,
+  `D`, `promolecular`, and `trace_scale` with trace normalization). The composite loss terms therefore work on
+  it unchanged.
+- **Output channels.** Each (element, element, shell, shell, degree) key gets one output channel, counted over
+  all species for diagonal blocks and all ordered species pairs for off-diagonal blocks. For QMugs this gives
+  2045, 3264, 2284, 768 and 144 off-diagonal channels for degrees 0 to 4; each atom pair computes only the
+  channels of its own element pair.
+- **Orbital order.** psi4's pure p and d functions equal PhiSNet's spherical harmonics after the permutations
+  p [2, 0, 1] and d [4, 2, 0, 1, 3]. The factor is one positive constant per degree, with no sign changes.
+- **Symmetry.** PhiSNet is equivariant under rotations and translations, as the paper states. It is not
+  guaranteed under reflections.
+
+Differences from the reference code, each covered by `phisnet_test.py`:
+1. Tensor products are written with `torch.einsum`, so the same sums are taken in a different order.
+2. Only each pair's own output channels are computed.
+3. Pairs beyond the cutoff are dropped from message passing, since their contributions are exactly zero.
+4. Blocks are assembled directly in psi4 order.
+5. Radial buffers are in the run dtype.
+6. There are no overlap, core Hamiltonian or energy branches.
+
+### Verifying the implementation
+
+```
+cd /work/xw262/HydraGNN/examples/qmugs
+sbatch scripts/dcc/qmugs_phisnet_test_dcc.sh
+```
+
+The script runs `phisnet_test.py` in float64 on CPU, on real MD17 and QMugs molecules, and then
+`composite_loss_test.py` and `schur_trace_test.py`. Jobs 62176622 and 62180293 (the final code, 2026-11-20) passed all of them. In
+`phisnet_test.py`, the measures below are relative differences unless stated otherwise:
+
+| check | result in job 62176622 |
+|---|---|
+| 1. psi4 order: permutation and one positive factor per degree; Clebsch-Gordan table identical to the reference file | largest residual 1.3e-15 |
+| 2. same weights in the reference code (`references/phisnet/phisnet_code/nn`): atomic features, diagonal and pair features, matrix | at most 1.7e-15, on ethanol and three QMugs conformers with S, Cl and Br (up to 1,094 ordered pairs beyond the cutoff), at a small size and at the paper's size |
+| 3. equivariance under a rotation and translation, with the rotation of the matrix computed from psi4's own basis functions; exact symmetry; atom permutation | at most 4.3e-15; asymmetry 0 |
+| 4. forces against central finite differences, invariant energy, rotating forces, interatomic potential provider | finite differences 3.9e-9, the rest at most 1.7e-15 |
+| 5. `phisnet_graph` `"stored"` on the complete graph against `"within_cutoff"` | 0 |
+| 6. triplet chunk sizes 1, 1000 and 1e9 | 0 |
+| 7. delta target at initialization equals the promolecular matrix, electron count after trace normalization, losses, the six refusals | exact, 0, 0, all refused |
+
+### Training and inference with the matrix head
+
+The head is enabled by a `PhiSNetMatrixHead` block in `NeuralNetwork`, read by `qmugs_densmat_train.py` and
+`QMugsInference` like the `SchurDecoder` block:
+
+```
+"PhiSNetMatrixHead": {
+  "enable": true,
+  "basis_table": "/work/xw262/HydraGNN/examples/qmugs/utils/def2-svp_shells.json",
+  "target": "total",
+  "loss": "entrywise",
+  "trace_normalization": false,
+  "num_residual_pc": 1, "num_residual_pn": 1, "num_residual_ii": 1, "num_residual_ij": 1,
+  "num_residual_full_ii": 2, "num_residual_full_ij": 2,
+  "triplet_chunk_size": 200000
+}
+```
+
+Rules for the block:
+- **It needs the PhiSNet backbone.** The block requires `Architecture.mpnn_type` `"PhiSNet"` and cannot be
+  enabled together with `SchurDecoder`. The `--schur_*` options are refused with it, both in training and in
+  inference.
+- **The output head stays a stub.** As for the Schur decoder, the Base output head is pinned to the stub width of
+  `Variables_of_interest.output_dim`, because the head builds unpadded matrices itself.
+- **`species_orbitals` is written by the training script, not by hand.** For every species in the pickle
+  metadata, it takes the angular momentum of each shell from `basis_table`. The result is written into the saved
+  config and logged; inference reads it back. For MD17 it is
+  `{'1': [0, 0, 1], '6': [0, 0, 0, 1, 1, 2], '8': [0, 0, 0, 1, 1, 2]}`.
+- **Full matrix only.** `target` stays `"total"` (decision 2026-11-20).
+
+Configs and wrappers:
+
+| file | what |
+|---|---|
+| `examples/md17_densmat/md17_phisnet.json` | MD17: paper size (128 features, degree 4, 128 radial functions, 5 blocks, cutoff 15 bohr), MAE only (c1), 32 conformers per rank, 50 epochs, patience 50; not tuned |
+| `examples/qmugs/qmugs_phisnet.json` | QMugs: the same, 1 conformer per rank, `conv_checkpointing` on; not tuned |
+| `examples/md17_densmat/scripts/dcc/md17_phisnet_dcc.sh`, `md17_phisnet_inference_dcc.sh` | MD17 training and inference, run names `md17-phisnet-train-` and `md17-phisnet-inference-` |
+| `scripts/dcc/qmugs_phisnet_dcc.sh`, `qmugs_phisnet_inference_dcc.sh` | QMugs training and inference, run names `qmugs-phisnet-train-` and `qmugs-phisnet-inference-` |
+
+Figures use the existing `md17_schur_figs_dcc.sh` and `qmugs_schur_figs_dcc.sh` with `LOG_DIR` set to the
+inference run. The four wrappers are copies of the Schur wrappers without the Schur options.
+
+MD17 commands, from `examples/md17_densmat`:
+
+```
+sbatch scripts/dcc/md17_phisnet_dcc.sh
+MODEL_DIR=/work/xw262/HydraGNN/logs/<run> CHECKPOINT_PATH=<run>_epoch_<n>.pk sbatch scripts/dcc/md17_phisnet_inference_dcc.sh
+MODEL_DIR=... CHECKPOINT_PATH=... PERC_DOWNSAMPLE_TEST=0.1 RUN_DOWNSTREAM_CALCULATION=1 \
+    DOWNSTREAM_CALCULATIONS='electron_density dipole_moment' sbatch scripts/dcc/md17_phisnet_inference_dcc.sh
+LOG_DIR=/work/xw262/HydraGNN/logs/<inference run> RUN_SAMPLE_FIGS=1 RUN_ELECTRON_DENSITY_FIGS=1 RUN_DIPOLE_FIGS=1 \
+    sbatch scripts/dcc/md17_schur_figs_dcc.sh
+```
+
+Verification of the wiring, 2026-11-20 (ledger `logs/phisnet/jobs.tsv`):
+
+| check | job | result |
+|---|---|---|
+| tests (`phisnet_test.py`, `composite_loss_test.py`, `schur_trace_test.py`) | 62181130 | all pass |
+| regression, Schur c1 MD17 epoch 47, new code against recorded inference 61236587 | 62181131 | 52 non-timing metrics agree to 4.7e-7 relative |
+| regression, dense c1 MD17 epoch 48, new code against recorded inference 61230696 | 62181132 | 36 non-timing metrics agree to 2.9e-7 relative |
+| MD17 head training, 1 epoch of 20 batches | 62181133 | finite losses, `species_orbitals` in the saved config |
+| MD17 head inference, full test | 62181482 | 3,001 conformers, none non-finite |
+| MD17 head inference, 10% subset with electron density and dipole | 62181483 | 300 conformers, all metrics present |
+| MD17 head figures | 62181865 | 65 figures |
+| QMugs head training, 1 epoch of 5 batches, and inference on 1% of the test set | 62181134, 62181512 | finite losses; 18 conformers, none non-finite |
+
+The smoke runs check that the scripts work. Their numbers are not results.
+
+### Profile at the paper's size
+
+Measured by `phisnet_checks/profile_memory.py` in job 62176626 (`profile-62176626/profile.json`, both archived in
+`/work/xw262/HydraGNN_archive/phisnet_development/`). The
+run used one RTX A5000 (24 GB), float32, 128 features, degree 4, 128 radial functions and 5 blocks, and measured
+one forward and backward pass as a mean of 3. The backbone has 12.2M parameters and the head brings the total to
+14.9M to 15.4M, depending on the species.
+
+| batch | backbone and head | same, `conv_checkpointing` | backbone only |
+|---|---|---|---|
+| QMugs largest conformer, 93 atoms, 798 functions | out of memory | 19.4 GB, 3.78 s | 14.2 GB, 1.72 s |
+| QMugs median conformer, 52 atoms, 538 functions | 9.4 GB, 1.61 s | 5.0 GB, 2.50 s | 4.5 GB, 1.10 s |
+| MD17 ethanol, 10 conformers | 3.8 GB, 1.33 s | 1.3 GB, 2.21 s | 2.5 GB, 1.09 s |
+| MD17 ethanol, 32 conformers | 11.4 GB, 1.59 s | 4.0 GB, 2.50 s | 7.6 GB, 1.18 s |
+
+- **Checkpointing covers the backbone only.** `conv_checkpointing` recomputes the backbone's modular blocks, not
+  the head.
+- **QMugs at paper size.** It fits only one conformer per GPU, and the largest conformers only with
+  checkpointing.
+- **Epoch time is not measured.** At 1.6 to 3.8 s per conformer, an epoch of the 14,867 QMugs training
+  conformers on 4 GPUs would take roughly 2 to 4 hours. This is arithmetic from the table above, not a
+  measurement.
 
 ## Diagnosing NaNs during training
 

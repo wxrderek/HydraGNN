@@ -1004,6 +1004,40 @@ class Base(Module):
         # heads still need equiv_node_feat and conv_args, so they are returned alongside
         return x, x_graph, equiv_node_feat, conv_args
 
+    def encode_layer_states(self, data):
+        """Node features after every message-passing layer, for decoders that read each layer (DeepDFT probes)."""
+
+        # The same embedding and conv loop as encode(), which is left unchanged; each state is what the
+        # next layer receives. Returns two lists over layers: inv_node_feat of shape
+        # (num_nodes_in_batch, hidden_dim) and the backbone's equiv_node_feat, whose shape depends on the backbone.
+        inv_node_feat, equiv_node_feat, conv_args = self._embedding(data)
+        batch_for_cond = (
+            data.batch if hasattr(data, "batch") and data.batch is not None else None
+        )
+        inv_states = []
+        equiv_states = []
+        for conv, feat_layer in zip(self.graph_convs, self.feature_layers):
+            if not self.conv_checkpointing:
+                inv_node_feat, equiv_node_feat = conv(
+                    inv_node_feat=inv_node_feat,
+                    equiv_node_feat=equiv_node_feat,
+                    **conv_args,
+                )
+            else:
+                inv_node_feat, equiv_node_feat = checkpoint(
+                    conv,
+                    use_reentrant=False,
+                    inv_node_feat=inv_node_feat,
+                    equiv_node_feat=equiv_node_feat,
+                    **conv_args,
+                )
+            inv_node_feat = self._postprocess_conv_output(
+                inv_node_feat, batch_for_cond, data, feat_layer
+            )
+            inv_states.append(inv_node_feat)
+            equiv_states.append(equiv_node_feat)
+        return inv_states, equiv_states
+
     def forward(self, data):
         x, x_graph, equiv_node_feat, conv_args = self.encode(data)
         tr.start("branch_forward")

@@ -44,4 +44,19 @@ MODEL_SPECIFIC_ARCHITECTURE_DEFAULTS = {
     "uma_use_composition_embedding": False,
     "uma_equivariant_vector_head": False,
     "uma_vector_head_index": None,
+    # PhiSNet: None for the initial inverse length scale means the paper's 0.5 per bohr, converted to
+    # per Angstrom in hydragnn/models/PhiSNetStack.py
+    # phisnet_graph: within_cutoff, stored (row 1 receives, as PyG), or stored_reversed (row 0 receives, as PAINNStack)
+    "phisnet_graph": "within_cutoff",
+    "phisnet_rbf_initial_gamma": None,
+    "phisnet_num_residual_pre_x": 1,
+    "phisnet_num_residual_post_x": 1,
+    "phisnet_num_residual_pre_vi": 1,
+    "phisnet_num_residual_pre_vj": 1,
+    "phisnet_num_residual_post_v": 1,
+    "phisnet_num_residual_output": 1,
+    # DeepDFT atom models (hydragnn/models/DeepDFTStack.py): Gaussian spacing and width of the
+    # DeepDFTSchNet edge expansion in Angstrom, and the atom graph of both models
+    "deepdft_gaussian_step": 0.1,
+    "deepdft_graph": "within_cutoff",
 }

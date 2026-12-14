@@ -5,6 +5,10 @@
 
 /cube_files
 /.ipynb_checkpoints
-# research scripts and reports of the long Schur run and the loss trials, kept out of git
+
+/density_loss/
 /schur_long/
 /loss_trials/
+/architecture_trials/
+/phisnet_checks/
+/neighbour_cap/

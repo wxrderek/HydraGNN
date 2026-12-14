@@ -231,6 +231,31 @@ Read the many markdowns previous agent sessions have produced in the codebase fo
 
 ---
 
+## Storage and backup
+
+DCC purges `/work` and `/cwork` after 75 days, by modification time. `/hpc/group` and `/hpc/home` are not purged.
+
+| what | where |
+|---|---|
+| repository, `logs/`, archive | `/work/xw262/HydraGNN/`, `/work/xw262/HydraGNN_archive/` |
+| preprocessed datasets (`<name>.pickle/`) | `/work/xw262/qmugs/` |
+| promolecular density matrices of each dataset | `/work/xw262/artifacts/` |
+| raw QMugs data (`wfns/`, `structures/`, csv files) | `/cwork/xw262/qmugs/`, read through `qmugs_data_dir` in `examples/qmugs/utils/download_data.json`; copied and verified 2026-10-29 (records in `/work/xw262/HydraGNN_archive/work_purge_2026-10/logs/move-raw/verify/`); the `/work` copy was deleted 2026-10-29 (records in `.../move-raw/deleted/`). Purge-eligible from about 2027-01-12; re-download from ETH (URLs in `download_data.json`) once purged |
+| MD17 ethanol data (not QMugs): raw SchNOrb database, wavefunctions, structures, index files, pickle | `/work/xw262/md17/`, built by `examples/md17_densmat/md17_data.py`; its promolecular matrices in `/work/xw262/artifacts/DCC_MODEL-MD17ethanol_..._DATA-MD17ethanol_.../` |
+| conda environment | `/hpc/group/youlab/xw262/HydraGNN-Installation-Duke-Compute-Cluster/` |
+| backup | `/hpc/group/youlab/xw262/work_backup/`, see its `README.md` |
+
+The backup mirrors `/work/xw262` and holds the repository, the archive, the baseline dataset
+`QMugs001_max800_delta_uptr_decodercmp_overlap` and its promolecular matrices, and since 2026-11-19 all of
+`/work/xw262/md17` and its promolecular matrices. It does not hold the raw QMugs data or any other preprocessed QMugs
+dataset. It is updated with `sbatch scripts/dcc/backup_work_dcc.sh` from `examples/qmugs/`.
+
+A SessionStart hook (`~/.claude/hooks/work_backup_age.sh`) reports the age of the last backup and the files changed
+since. At the start of every session, tell me the backup age it reports and, if files changed, ask whether to update
+the backup.
+
+---
+
 ## Relevant directories
 
 The subdirectories from root we care about for coding are

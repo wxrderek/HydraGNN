@@ -1,0 +1,82 @@
+{
+    "Verbosity": {
+        "level": 2
+    },
+    "NeuralNetwork": {
+        "Architecture": {
+            "enable_interatomic_potential": false,
+            "equivariance": false,
+            "graph_pooling": "mean",
+            "task_weights": [
+                1.0
+            ],
+            "max_neighbours": 7,
+            "output_heads": {
+                "graph": {
+                    "num_sharedlayers": 0,
+                    "dim_sharedlayers": 8,
+                    "num_headlayers": 1,
+                    "dim_headlayers": [
+                        8
+                    ]
+                }
+            },
+            "mpnn_type": "DeepDFTSchNet",
+            "hidden_dim": 128,
+            "num_conv_layers": 6,
+            "radius": 4.0,
+            "deepdft_gaussian_step": 0.1,
+            "deepdft_graph": "within_cutoff"
+        },
+        "DeepDFTDecoder": {
+            "stored_target": "delta",
+            "basis_table": "/work/xw262/HydraGNN/examples/qmugs/utils/def2-svp_shells.json",
+            "cutoff": 4.0,
+            "num_radial": 30,
+            "gaussian_step": 0.1,
+            "train_probes": 1000,
+            "eval_probes": 5000,
+            "grid_spacing_bohr": 0.2,
+            "grid_overage_bohr": 4.0,
+            "seed": 0,
+            "variant": "invariant"
+        },
+        "Variables_of_interest": {
+            "input_node_features": [
+                0
+            ],
+            "output_index": [
+                0
+            ],
+            "output_dim": [
+                1
+            ],
+            "output_names": [
+                "density_matrix_delta_uptr"
+            ],
+            "type": [
+                "graph"
+            ],
+            "mask_output_loss": {
+                "mask": false
+            },
+            "denormalize_output": false
+        },
+        "Training": {
+            "num_epoch": 10,
+            "EarlyStopping": false,
+            "patience": 20,
+            "Checkpoint": true,
+            "perc_train": 0.8,
+            "loss_function_type": "mse",
+            "batch_size": 2,
+            "precision": "fp32",
+            "continue": 0,
+            "startfrom": "",
+            "Optimizer": {
+                "type": "Adam",
+                "learning_rate": 0.0001
+            }
+        }
+    }
+}

@@ -181,6 +181,8 @@ SCHUR_NUM_EPOCH=${SCHUR_NUM_EPOCH:-5}
 # 1 also stores the overlap matrix and the number of electrons of each conformer
 # (overlap_upper_triangle, n_electrons), about 1.3 MB more per conformer at a padding of 800
 SCHUR_STORE_OVERLAP=${SCHUR_STORE_OVERLAP:-0}
+# 1 builds each graph from the nearest max_neighbours atoms within the radius (--nearest_neighbours)
+SCHUR_NEAREST_NEIGHBOURS=${SCHUR_NEAREST_NEIGHBOURS:-0}
 
 SCHUR_SIZE_AWARE_ARGS=()
 if [ -n "${SCHUR_MAX_DENSITY_MATRIX_SIZE:-}" ]; then
@@ -191,6 +193,9 @@ if [ "$SCHUR_UPDATE_MAX_PADDED_DIMENSION" = "1" ]; then
 fi
 if [ "$SCHUR_STORE_OVERLAP" = "1" ]; then
     SCHUR_SIZE_AWARE_ARGS+=(--store_overlap_matrix)
+fi
+if [ "$SCHUR_NEAREST_NEIGHBOURS" = "1" ]; then
+    SCHUR_SIZE_AWARE_ARGS+=(--nearest_neighbours)
 fi
 
 # --- More paths ---

@@ -1,0 +1,24 @@
+{
+    "dataset_name": "md17",
+    "data_dir": "/work/xw262/md17",
+    "qmugs_data_dir": "/work/xw262/md17",
+    "wfns_subdir": "wfns",
+    "densmat_sizes_path": "/work/xw262/md17/densmat_sizes.json",
+    "molecule": "ethanol",
+    "archive_name": "md17_ethanol",
+    "raw_dir": "/work/xw262/md17/raw",
+    "raw_db": "/work/xw262/md17/raw/schnorb_hamiltonian_ethanol_dft.db",
+    "url": "https://quantum-machine.org/data/schnorb_hamiltonian/schnorb_hamiltonian_ethanol_dft.tgz",
+    "psi4": {
+        "method": "pbe",
+        "basis": "def2-svp",
+        "reference": "rks",
+        "scf_type": "pk",
+        "e_convergence": 1e-10,
+        "d_convergence": 1e-10,
+        "dft_radial_points": 99,
+        "dft_spherical_points": 590,
+        "ints_tolerance": 1e-12,
+        "memory": "2 GB"
+    }
+}

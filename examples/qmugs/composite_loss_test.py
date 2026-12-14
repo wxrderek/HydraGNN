@@ -12,6 +12,9 @@ Everything runs in float64 on CPU with synthetic inputs. The checks are, in orde
      training steps on the stub model, where trace normalization alone drifts
   7. dense trace normalization: exact electron count, padding untouched, agreement with the
      Schur scaling, gradcheck, and Base.loss comparing the normalized rows with the target
+  8. electron density terms: zero at the truth, gradcheck, Schur and dense adapters agree,
+     deterministic points in eval mode and new points in training mode, refusal of a sampler
+     whose widest Gaussian gives infinite variance
 
 Run it from the qmugs example directory, or through scripts/dcc/qmugs_composite_loss_test_dcc.sh.
 '''
@@ -23,7 +26,7 @@ import argparse
 
 import numpy as np
 import torch
-from torch_geometric.data import Batch
+from torch_geometric.data import Batch, Data
 
 from hydragnn.domain_losses import CompositeLoss, create_domain_loss
 from hydragnn.domain_losses.density_matrix import (
@@ -326,6 +329,116 @@ def check_dense_trace_normalization(generator):
     return all(results)
 
 
+def build_water(n_padded: int, generator, shift: float = 0.0):
+    '''a water geometry in angstrom with def2-SVP orbital metadata, oxygen first, random matrices'''
+    shells = {8: [0, 0, 0, 1, 1, 2], 1: [0, 0, 1]}
+    atoms = [8, 1, 1]
+    to_atom, angular_momentum, within_shell, shell_ordinal = [], [], [], []
+    for atom, atomic_number in enumerate(atoms):
+        for ordinal, l in enumerate(shells[atomic_number]):
+            for m in range(2 * l + 1):
+                to_atom.append(atom)
+                angular_momentum.append(l)
+                within_shell.append(m)
+                shell_ordinal.append(ordinal)
+    n_basis = len(to_atom)
+    matrix = random_psd_matrix(n_basis, rank=6, generator=generator)
+    promolecular = random_psd_matrix(n_basis, rank=6, generator=generator)
+    overlap = random_overlap_matrix(n_basis, generator)
+    positions = torch.tensor([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]], dtype=WORKING_DTYPE) + shift
+    return Data(
+        x=torch.randn((3, 4), dtype=WORKING_DTYPE, generator=generator),
+        pos=positions,
+        atomic_numbers=torch.tensor(atoms, dtype=WORKING_DTYPE).reshape(-1, 1),
+        y=padded_upper_triangle(matrix - promolecular, n_padded),
+        promolecular_upper_triangle=padded_upper_triangle(promolecular, n_padded),
+        overlap_upper_triangle=padded_upper_triangle(overlap, n_padded),
+        n_electrons=torch.tensor(10, dtype=torch.int32),
+        density_matrix_dim=torch.tensor(n_basis, dtype=torch.int32),
+        natoms_int=torch.tensor(3, dtype=torch.int32),
+        charge=torch.tensor(0, dtype=torch.int32),
+        multiplicity=torch.tensor(1, dtype=torch.int32),
+        orbital_to_atom=torch.tensor(to_atom, dtype=torch.int32),
+        orbital_angular_momentum=torch.tensor(angular_momentum, dtype=torch.int32),
+        orbital_within_shell=torch.tensor(within_shell, dtype=torch.int32),
+        orbital_shell=torch.tensor(shell_ordinal, dtype=torch.int32),
+    )
+
+
+def check_electron_density(generator):
+    '''8. the electron density terms on two water molecules with the def2-SVP basis table'''
+    import os
+    from hydragnn.decoders.schur.model import dense_from_padded_target
+    from hydragnn.domain_losses.electron_density import (
+        electron_density_views,
+        density_afe_term,
+        density_l2_term,
+    )
+
+    n_padded = 30
+    molecules = [build_water(n_padded, generator), build_water(n_padded, generator, shift=0.3)]
+    batch = Batch.from_data_list(molecules)
+    totals, promolecular = [], []
+    for molecule in molecules:
+        n_basis = int(molecule.density_matrix_dim)
+        pro = dense_from_padded_target(molecule.promolecular_upper_triangle, n_basis)
+        promolecular.append(pro)
+        totals.append(dense_from_padded_target(molecule.y, n_basis) + pro)
+    predictions = [random_psd_matrix(int(D.shape[0]), rank=6, generator=generator) for D in totals]
+
+    def schur_pred(D_hats):
+        return {'graph_index': [0, 1], 'D_hat': D_hats, 'D': totals, 'promolecular': promolecular, 'trace_scale': [None, None]}
+
+    table = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'utils', 'def2-svp_shells.json')
+    options = {'electron_density': {'basis_table': table, 'num_points': 300, 'sampler_widths_bohr': [0.3, 1.5],
+                                    'core_rungs': 2, 'seed': 0}}
+    terms = {'density_l2': density_l2_term, 'density_afe': density_afe_term}
+    eval_model = types.SimpleNamespace(training=False)
+
+    # zero at the truth
+    views = electron_density_views(schur_pred(totals), batch, eval_model, options)
+    at_truth = max(float(term(views)) for term in terms.values())
+
+    # gradcheck through the view builder with respect to the first prediction, points fixed by the eval seed
+    passed = True
+    for term in terms.values():
+        D_hat = predictions[0].clone().requires_grad_(True)
+
+        def evaluate(D_hat):
+            return term(electron_density_views(schur_pred([D_hat, predictions[1]]), batch, eval_model, options))
+
+        passed = passed and torch.autograd.gradcheck(evaluate, (D_hat,), eps=1e-6, atol=1e-6)
+
+    # the dense head adapter slices the same molecules out of the batch
+    dense_options = dict(options, dense_target='delta')
+    dense_pred = [torch.stack([padded_upper_triangle(P - pro, n_padded) for P, pro in zip(predictions, promolecular)])]
+    schur_views = electron_density_views(schur_pred(predictions), batch, eval_model, options)
+    dense_views = electron_density_views(dense_pred, batch, eval_model, dense_options)
+    adapter_difference = max(abs(float(term(schur_views)) - float(term(dense_views))) for term in terms.values())
+
+    # eval mode repeats its points, training mode draws new ones
+    repeat_difference = abs(float(density_l2_term(electron_density_views(schur_pred(predictions), batch, eval_model, options)))
+                            - float(density_l2_term(schur_views)))
+    train_model = types.SimpleNamespace(training=True)
+    first = float(density_l2_term(electron_density_views(schur_pred(predictions), batch, train_model, options)))
+    second = float(density_l2_term(electron_density_views(schur_pred(predictions), batch, train_model, options)))
+
+    # widest width 0.5 bohr is below the bound from the smallest exponent of the table
+    narrow = {'electron_density': dict(options['electron_density'], sampler_widths_bohr=[0.2, 0.5])}
+    try:
+        electron_density_views(schur_pred(predictions), batch, eval_model, narrow)
+        refused = False
+    except ValueError:
+        refused = True
+
+    ok = (at_truth < 1e-24 and bool(passed) and adapter_difference < 1e-12 and repeat_difference == 0.0
+          and first != second and refused)
+    return report('electron_density_terms', ok,
+                  f'value at truth {at_truth:.2e}, gradcheck {bool(passed)}, adapter difference {adapter_difference:.2e}, '
+                  f'eval repeat difference {repeat_difference:.2e}, training draws differ {first != second}, '
+                  f'narrow sampler refused {refused}')
+
+
 def main():
     parser = argparse.ArgumentParser(description='verification for the composite loss terms')
     parser.add_argument('--seed', type=int, default=0, help='random seed')
@@ -344,6 +457,7 @@ def main():
         check_unchanged_without_provider(generator),
         check_trace_scale_bounded(generator, arguments.steps),
         check_dense_trace_normalization(generator),
+        check_electron_density(generator),
     ]
     logging.info('ALL PASS' if all(outcomes) else 'SOME CHECKS FAILED')
     sys.exit(0 if all(outcomes) else 1)

@@ -18,6 +18,8 @@ HydraGNN-Installation-Duke-Compute-Cluster/
 references/*_info/
 references/*_methods/
 references/*_presentation_draft/
+references/*
+**/slurm_output/
 *.doc
 *.docx
   **/logs/

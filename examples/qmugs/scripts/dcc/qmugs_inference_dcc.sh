@@ -49,7 +49,7 @@ EXAMPLE_DIR="$HYDRAGNN_ROOT/examples/qmugs"
 MODEL_DIR=${MODEL_DIR:-$HYDRAGNN_ROOT/logs/qmugs-55245318-NN2-PM-FSDP0-V2-TP0}
 CHECKPOINT_PATH=${CHECKPOINT_PATH:-qmugs-55245318-NN2-PM-FSDP0-V2-TP0_epoch_65.pk}
 DATASET_BASEDIR=${DATASET_BASEDIR:-/work/$USER/qmugs/QMugs001_new.pickle}
-QMUGS_DATA_DIR=${QMUGS_DATA_DIR:-/work/$USER/qmugs}
+QMUGS_DATA_DIR=${QMUGS_DATA_DIR:-/cwork/$USER/qmugs}
 LOG_NAME=${LOG_NAME:-QMugs_inference}
 
 # --- Inference data configs ---
@@ -221,7 +221,7 @@ CHECKPOINT_PATH=qmugs-train-50461062-NN1-DCC-FSDP0-V2_epoch_4.pk
 
 DATASET_BASEDIR=/work/$USER/qmugs/QMugs0001_max800_delta_uptr-DCC.pickle
 ARTIFACTS_DIR=/work/$USER/artifacts/artifacts_model-QMugs0001_max800_delta_uptr_data-QMugs0001_max800_delta_uptr-DCC
-QMUGS_DATA_DIR=/work/$USER/qmugs
+QMUGS_DATA_DIR=/cwork/$USER/qmugs
 
 PERC_DOWNSAMPLE_TEST=0.5
 

@@ -62,7 +62,7 @@ if [ -z "${MODEL_DIR:-}" ] || [ -z "${CHECKPOINT_PATH:-}" ]; then
     exit 1
 fi
 DATASET_BASEDIR=${DATASET_BASEDIR:-/work/$USER/qmugs/QMugs001_max800_delta_uptr_decodercmp_overlap.pickle}
-QMUGS_DATA_DIR=${QMUGS_DATA_DIR:-/work/$USER/qmugs}
+QMUGS_DATA_DIR=${QMUGS_DATA_DIR:-/cwork/$USER/qmugs}
 ARTIFACTS_DIR=${ARTIFACTS_DIR:-/work/$USER/artifacts/DCC_MODEL-QMugs001_max800_delta_uptr_decodercmp_DATA-QMugs001_max800_delta_uptr_decodercmp}
 SCHUR_ROUTING=${SCHUR_ROUTING:-free_running}
 SCHUR_TRACE_NORMALIZATION=${SCHUR_TRACE_NORMALIZATION:-config}

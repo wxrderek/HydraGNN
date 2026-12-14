@@ -22,7 +22,7 @@ rng = np.random.default_rng(random_state)
 from torch_geometric.transforms import Distance
 
 import hydragnn
-from hydragnn.decoders import SchurDecoderModel
+from hydragnn.decoders import SchurDecoderModel, PhiSNetMatrixModel
 from hydragnn.utils.model import print_model
 from hydragnn.utils.pooling import graph_pooled_dim
 from hydragnn.utils.print.print_utils import iterate_tqdm, log, log0
@@ -123,6 +123,25 @@ if __name__ == "__main__":
         action="store_true",
         help="also store the overlap matrix and the number of electrons of each conformer during preprocessing",
     )
+    parser.add_argument(
+        "--nearest_neighbours",
+        action="store_true",
+        help="build each graph from the nearest max_neighbours atoms within the radius during preprocessing, "
+             "instead of the subset that torch_cluster picks",
+    )
+    parser.add_argument(
+        "--nested_split",
+        action="store_true",
+        help="select molecules with the nested split shared by all nested datasets (QMugsDataset._nested_train_val_test_ids); "
+             "requires --preonly --streaming_preonly",
+    )
+    parser.add_argument(
+        "--download_config",
+        type=str,
+        help="dataset paths config, relative to this directory or absolute; other datasets such as "
+             "examples/md17_densmat/utils/md17_data.json use the QMugs layout",
+        default="utils/download_data.json",
+    )
 
     # Schur decoder overrides. Everything else about the decoder is configured in the JSON;
     # these three are exposed because sweeping them is the point of the first runs, and
@@ -181,7 +200,7 @@ if __name__ == "__main__":
     # read config files
     with open(input_filename, 'r') as f:
         config = json.load(f)
-    with open(os.path.join(dirpwd, 'utils/download_data.json'), 'r') as f:
+    with open(os.path.join(dirpwd, args.download_config), 'r') as f:
         download_config = json.load(f)
         
     dataset_dir = download_config.get('data_dir', './dataset')
@@ -206,6 +225,20 @@ if __name__ == "__main__":
         raise ValueError(
             "--schur_* options were given but the config has no enabled SchurDecoder block"
         )
+
+    # the PhiSNet block-wise matrix head, which like the Schur decoder never calls the Base output head
+    phisnet_config = config["NeuralNetwork"].get("PhiSNetMatrixHead", None)
+    use_phisnet_head = phisnet_config is not None and phisnet_config.get("enable", False)
+    if use_phisnet_head and use_schur_decoder:
+        raise ValueError("PhiSNetMatrixHead and SchurDecoder cannot both be enabled")
+    if use_phisnet_head and config["NeuralNetwork"]["Architecture"]["mpnn_type"] != "PhiSNet":
+        raise ValueError("PhiSNetMatrixHead needs Architecture.mpnn_type 'PhiSNet'")
+    # either decoder builds the matrix itself, so the Base output head stays a stub
+    decoder_replaces_head = use_schur_decoder or use_phisnet_head
+
+    # the nested split exists only for streaming preprocessing, so it can never change a training run
+    if args.nested_split and not (args.preonly and args.streaming_preonly):
+        raise ValueError("--nested_split requires --preonly --streaming_preonly")
 
     if args.update_max_padded_dimension:
         if args.max_density_matrix_size is None:
@@ -253,7 +286,7 @@ if __name__ == "__main__":
     # The Schur decoder builds the matrix itself and never calls the Base output head, so the
     # head keeps the stub width set in the config. Widening it to T(N_pad) here would rebuild
     # exactly the multi-billion-parameter head the decoder exists to replace.
-    if args.update_max_padded_dimension and not use_schur_decoder:
+    if args.update_max_padded_dimension and not decoder_replaces_head:
         var_config["output_dim"] = [padding_dim] * len(var_config["output_names"])
 
     if density_matrix_delta and args.preonly and args.artifacts_dir is None:
@@ -276,7 +309,7 @@ if __name__ == "__main__":
     # ensure consistent padded matrix dimensions. The Schur decoder is exempt for the same
     # reason it is exempt from the widening above: it never calls the Base output head, so its
     # output_dim is a deliberate stub rather than the width of a padded target.
-    if not use_schur_decoder:
+    if not decoder_replaces_head:
         assert all(output_dim == padding_dim for output_dim in var_config["output_dim"])
 
     # reset batch size and epochs if specified
@@ -315,6 +348,8 @@ if __name__ == "__main__":
         raise ValueError("density_matrix.trace_normalization needs the composite loss provider enabled")
     if use_schur_decoder and dense_trace_normalization:
         raise ValueError("density_matrix.trace_normalization is for the dense head; set SchurDecoder.trace_normalization instead")
+    if use_phisnet_head and dense_trace_normalization:
+        raise ValueError("density_matrix.trace_normalization is for the dense head; set PhiSNetMatrixHead.trace_normalization instead")
     schur_trace_normalization = use_schur_decoder and schur_config.get("trace_normalization", False)
     if (schur_trace_normalization or dense_trace_normalization) and "electron_count" not in active_terms:
         log("[WARNING] trace_normalization is on without an active electron_count composite loss term; "
@@ -345,6 +380,7 @@ if __name__ == "__main__":
             upper_triangle=upper_triangle,
             artifacts_dir=args.artifacts_dir,
             store_overlap_matrix=args.store_overlap_matrix,
+            nearest_neighbours=args.nearest_neighbours,
         )
 
         if args.streaming_preonly:
@@ -365,6 +401,7 @@ if __name__ == "__main__":
                 use_subdir=True,
                 nmax_persubdir=10_000,
                 compute_pna_deg=True,
+                nested_split=args.nested_split,
             )
 
             config["pna_deg"] = streaming_info["pna_deg"]
@@ -562,6 +599,14 @@ if __name__ == "__main__":
             f"instead of the padded target width {padding_dim}; the head is never called",
             rank=0,
         )
+    if use_phisnet_head:
+        stub_dim = config["NeuralNetwork"]["Variables_of_interest"]["output_dim"]
+        config["NeuralNetwork"]["Architecture"]["output_dim"] = list(stub_dim)
+        log(
+            f"[INFO] PhiSNet matrix head: Base output head pinned to output_dim={list(stub_dim)} "
+            f"instead of the padded target width {padding_dim}; the head is never called",
+            rank=0,
+        )
 
     # ----------------------------------------------------------------------------------------------------
     # resolve pooling widths before the config is saved and the model is built
@@ -670,6 +715,33 @@ if __name__ == "__main__":
             rank=0,
         )
 
+    # ----------------------------------------------------------------------------------------------------
+    # PhiSNet matrix head: the shells of every species, from the dataset species list and the basis table
+
+    if use_phisnet_head:
+        if "species" not in orbital_metadata_attrs:
+            raise ValueError(
+                "The PhiSNet matrix head needs the species list in the pickle metadata; re-run "
+                "preprocessing with --preonly to record it"
+            )
+        if "basis_table" not in phisnet_config:
+            raise ValueError("PhiSNetMatrixHead needs basis_table, the path of the basis shell table")
+        with open(phisnet_config["basis_table"], "r") as f:
+            basis_elements = json.load(f)["elements"]
+        missing = [int(z) for z in orbital_metadata_attrs["species"] if str(int(z)) not in basis_elements]
+        if missing:
+            raise ValueError(f"species {missing} of the dataset are missing from {phisnet_config['basis_table']}")
+        # written into the config so the saved config alone reproduces the identical model
+        phisnet_config["species_orbitals"] = {
+            str(int(z)): [int(shell["l"]) for shell in basis_elements[str(int(z))]]
+            for z in orbital_metadata_attrs["species"]
+        }
+        log(
+            "[INFO] PhiSNet matrix head: shell angular momenta per species, from the dataset species list "
+            f"and {phisnet_config['basis_table']}: {phisnet_config['species_orbitals']}",
+            rank=0,
+        )
+
     comm.Barrier()
 
     # LINE BELOW THROWS DIMENSION MISMATCH ERROR
@@ -704,6 +776,17 @@ if __name__ == "__main__":
         log(f"[INFO] Schur decoder attached: routing={schur_config.get('routing')}, "
             f"supervision={schur_config.get('supervision')}, "
             f"target={schur_config.get('target')}", rank=0)
+
+    # attach the PhiSNet block-wise matrix head, built from the saved block like the Schur decoder
+    if use_phisnet_head:
+        backbone_dtype = next(model.parameters()).dtype
+        backbone_device = next(model.parameters()).device
+        head_kwargs = {k: v for k, v in phisnet_config.items() if k not in ("enable", "basis_table")}
+        model = PhiSNetMatrixModel(model, **head_kwargs).to(
+            device=backbone_device, dtype=backbone_dtype
+        )
+        log(f"[INFO] PhiSNet matrix head attached: target={phisnet_config.get('target', 'total')}, "
+            f"loss={phisnet_config.get('loss', 'entrywise')}", rank=0)
 
     model, _ = hydragnn.utils.distributed.distributed_model_wrapper(
         model, None, verbosity

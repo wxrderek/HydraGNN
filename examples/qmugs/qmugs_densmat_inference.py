@@ -569,6 +569,13 @@ if __name__ == "__main__":
     if pretrained_model.is_schur:
         # the Schur decoder unpads inside its forward; its stub head width is not N_pad
         max_size = None
+    elif pretrained_model.is_phisnet_head:
+        # the PhiSNet matrix head also builds unpadded matrices, and it has no routing or Schur options
+        if args.schur_routing is not None:
+            raise ValueError("--schur_routing applies only to Schur decoder models")
+        if args.schur_trace_normalization != "config":
+            raise ValueError("--schur_trace_normalization applies only to Schur decoder models")
+        max_size = None
     else:
         if args.schur_routing is not None:
             raise ValueError("--schur_routing applies only to Schur decoder models")

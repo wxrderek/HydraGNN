@@ -28,7 +28,7 @@ from torch_geometric.loader import DataLoader
 from torch_geometric.transforms import Distance
 
 import hydragnn
-from hydragnn.decoders import SchurDecoderModel
+from hydragnn.decoders import SchurDecoderModel, PhiSNetMatrixModel
 from hydragnn.decoders.schur.losses import relative_errors
 from hydragnn.decoders.schur.model import trace_normalize
 from hydragnn.train.train_validate_test import move_batch_to_device, resolve_precision, get_autocast_and_scaler
@@ -116,6 +116,7 @@ class QMugsDataset(AbstractBaseDataset):
         upper_triangle=False,
         artifacts_dir=None,
         store_overlap_matrix=False,
+        nearest_neighbours=False,
         normalize=False, # NOT IMPLEMENTED YET
     ):
         super().__init__()
@@ -134,6 +135,8 @@ class QMugsDataset(AbstractBaseDataset):
         self.artifacts_dir = os.path.abspath(artifacts_dir) if artifacts_dir is not None else None
         # when True, also store the overlap matrix and the number of electrons of each conformer
         self.store_overlap_matrix = store_overlap_matrix
+        # when True, each atom receives from its nearest max_neighbours atoms within the radius, not a random subset
+        self.nearest_neighbours = nearest_neighbours
 
         if self.density_matrix_delta and self.predict_alpha_beta:
             raise NotImplementedError("Delta learning is implemented only for total density matrices")
@@ -167,10 +170,14 @@ class QMugsDataset(AbstractBaseDataset):
         # paths to data
         self.download_config = download_config or {}
         self.data_dir = download_config.get('data_dir', 'dataset')
-        self.wfns_dir = os.path.join(self.data_dir, download_config.get('wfns_subdir', 'wfns'))
+        # raw QMugs files may live apart from the preprocessed datasets, which stay in data_dir
+        self.qmugs_data_dir = download_config.get('qmugs_data_dir', self.data_dir)
+        # name stored on every sample, "md17" for the MD17 ethanol dataset in the QMugs layout
+        self.dataset_name = download_config.get('dataset_name', 'qmugs')
+        self.wfns_dir = os.path.join(self.qmugs_data_dir, download_config.get('wfns_subdir', 'wfns'))
 
         # get chembl_id's and dirs of all molecules via tarball_assignment.csv
-        tarball_assignment = pd.read_csv(os.path.join(self.data_dir, 'tarball_assignment.csv'))
+        tarball_assignment = pd.read_csv(os.path.join(self.qmugs_data_dir, 'tarball_assignment.csv'))
 
         # store dir paths
         self.molecule_dirs = {}
@@ -182,7 +189,7 @@ class QMugsDataset(AbstractBaseDataset):
                 chembl_id,
             )
             sdf_dir = os.path.join(
-                self.data_dir, 
+                self.qmugs_data_dir,
                 'structures',
                 chembl_id,
             )
@@ -535,7 +542,7 @@ class QMugsDataset(AbstractBaseDataset):
 
             # predict alpha and beta matrices jointly as separate vectors
             data_object = Data(
-                dataset_name="qmugs",
+                dataset_name=self.dataset_name,
                 natoms=natoms,
                 pos=pos,
                 cell=cell, # not needed
@@ -572,7 +579,7 @@ class QMugsDataset(AbstractBaseDataset):
         else:
             # predict the full density matrix only
             data_object = Data(
-                dataset_name="qmugs",
+                dataset_name=self.dataset_name,
                 natoms=natoms,
                 pos=pos,
                 cell=cell, # not needed
@@ -626,7 +633,24 @@ class QMugsDataset(AbstractBaseDataset):
             data_object.n_electrons = n_electrons
 
         # apply graph transforms
-        data_object = self.radius_graph(data_object)
+        if self.nearest_neighbours:
+            # edge_index row 0 is the source atom, row 1 the receiving atom, as in RadiusGraph
+            pos = data_object.pos.to(torch.float64) # (number of atoms, 3), Angstrom
+            n_atoms = pos.shape[0]
+            distance = torch.cdist(pos, pos) # (receiving atom, source atom), Angstrom
+            outside = (distance > self.radius) | torch.eye(n_atoms, dtype=torch.bool)
+            distance = torch.where(outside, torch.full_like(distance, float('inf')), distance)
+            # stable sort orders equal distances by the lower source atom index
+            n_keep = min(self.max_neighbours, n_atoms - 1)
+            sorted_distance, sources = torch.sort(distance, dim=1, stable=True)
+            sorted_distance, sources = sorted_distance[:, :n_keep], sources[:, :n_keep] # (number of atoms, n_keep)
+            keep = torch.isfinite(sorted_distance)
+            targets = torch.arange(n_atoms).unsqueeze(1).expand(-1, n_keep) # (number of atoms, n_keep)
+            data_object.edge_index = torch.stack([sources[keep], targets[keep]], dim=0) # (2, number of edges)
+            assert data_object.edge_index.dtype == torch.int64
+            assert data_object.edge_index.shape == (2, int(keep.sum()))
+        else:
+            data_object = self.radius_graph(data_object)
         data_object = transform_coordinates(data_object)
         data_object.edge_shifts = torch.zeros(
             (data_object.edge_index.size(1), 3), dtype=torch.float32
@@ -646,6 +670,8 @@ class QMugsDataset(AbstractBaseDataset):
             'eda',
             'densmat_eda.json',
         )
+        # datasets other than QMugs, e.g. MD17 ethanol, give their own sizes file in the same format
+        eda_path = self.download_config.get('densmat_sizes_path', eda_path)
         if not os.path.isfile(eda_path):
             raise FileNotFoundError(
                 f'Density matrix EDA file not found: {eda_path}'
@@ -739,7 +765,80 @@ class QMugsDataset(AbstractBaseDataset):
         return trainset_ids, valset_ids, testset_ids
 
 
-    def load_and_split_dataset(self, 
+    def _nested_train_val_test_ids(
+        self,
+        perc_load: float,
+        perc_train: float = 0.8,
+        max_density_matrix_size: int = None,
+    ):
+        '''return train, val and test molecule IDs nested across perc_load and size cap, plus a record of the selection
+        each molecule has a fixed position in one seeded shuffle and a fixed label from that position'''
+
+        if perc_train != 0.8:
+            raise ValueError(f"nested split labels are fixed at 80/10/10 and require perc_train=0.8, got {perc_train}")
+        if max_density_matrix_size is None or max_density_matrix_size <= 0:
+            raise ValueError("nested split requires a positive max_density_matrix_size")
+        if not 0.0 < perc_load <= 1.0:
+            raise ValueError(f"perc_load must be in (0, 1], got {perc_load}")
+
+        # sorted so the order is independent of the csv rows, local generator so the global random state is untouched
+        all_ids = sorted(self.molecule_dirs.keys())
+        random.Random(random_state).shuffle(all_ids)
+        num_prefix = int(len(all_ids) * perc_load)
+
+        density_matrix_sizes = self._density_matrix_sizes_from_eda()
+
+        # position modulo 10 gives the label, 0 to 7 train, 8 validation, 9 test
+        position_labels = ['trainset'] * 8 + ['valset', 'testset']
+        split_ids = {'trainset': [], 'valset': [], 'testset': []}
+        molecules = [] # molecule ID, position, label and density matrix size of each selected molecule
+        num_missing_size = 0
+        num_above_cap = 0
+        for position, chembl_id in enumerate(all_ids[:num_prefix]):
+            if chembl_id not in density_matrix_sizes:
+                # skipped as in _filter_ids_by_density_matrix_size, counted instead of logged per molecule
+                num_missing_size += 1
+                continue
+            density_matrix_size = int(density_matrix_sizes[chembl_id])
+            if density_matrix_size > max_density_matrix_size:
+                num_above_cap += 1
+                continue
+            label = position_labels[position % 10]
+            split_ids[label].append(chembl_id)
+            molecules.append([chembl_id, position, label, density_matrix_size])
+
+        if len(molecules) == 0:
+            raise ValueError(f'No molecules selected for perc_load={perc_load}, max_density_matrix_size={max_density_matrix_size}')
+
+        record = {
+            'definition': (
+                'sorted molecule IDs from tarball_assignment.csv, shuffled with random.Random(seed); '
+                'a molecule is selected when its position is below int(num_molecules_total * perc_load) and its '
+                'density matrix size (eda/densmat_eda.json) is at most max_density_matrix_size; '
+                'label is trainset for position % 10 in 0..7, valset for 8, testset for 9'
+            ),
+            'seed': random_state,
+            'perc_load': perc_load,
+            'perc_train': perc_train,
+            'max_density_matrix_size': max_density_matrix_size,
+            'num_molecules_total': len(all_ids),
+            'num_molecules_in_prefix': num_prefix,
+            'num_missing_size': num_missing_size,
+            'num_above_cap': num_above_cap,
+            'num_molecules': {label: len(ids) for label, ids in split_ids.items()},
+            'molecules': molecules,
+        }
+        log(
+            f"[INFO] Nested split: {len(all_ids)} molecules, prefix {num_prefix}, "
+            f"{num_missing_size} without size, {num_above_cap} above cap, selected "
+            f"train={len(split_ids['trainset'])}, val={len(split_ids['valset'])}, test={len(split_ids['testset'])}",
+            rank=0,
+        )
+
+        return split_ids['trainset'], split_ids['valset'], split_ids['testset'], record
+
+
+    def load_and_split_dataset(self,
         perc_load: float = 1.0, 
         perc_train: float = 0.8,
         max_density_matrix_size: int = None,
@@ -827,6 +926,7 @@ class QMugsDataset(AbstractBaseDataset):
         compute_pna_deg: bool = True,
         verbosity: int = 2,
         log_every: int = 100,
+        nested_split: bool = False,
     ):
         '''load, split, and stream QMugs dataset directly to pickle files'''
 
@@ -848,11 +948,24 @@ class QMugsDataset(AbstractBaseDataset):
         )
 
         # generate train/val/test split indices for all molecules
-        trainset_ids, valset_ids, testset_ids = self._train_val_test_ids(
-            perc_load=perc_load,
-            perc_train=perc_train,
-            max_density_matrix_size=max_density_matrix_size,
-        )
+        if nested_split:
+            # opt-in split shared by all nested datasets, computed identically on every rank
+            trainset_ids, valset_ids, testset_ids, nested_record = self._nested_train_val_test_ids(
+                perc_load=perc_load,
+                perc_train=perc_train,
+                max_density_matrix_size=max_density_matrix_size,
+            )
+            if rank == 0:
+                os.makedirs(basedir, exist_ok=True)
+                with open(os.path.join(basedir, "nested_split.json"), "w") as f:
+                    json.dump(nested_record, f)
+                log(f"[INFO] Wrote {os.path.join(basedir, 'nested_split.json')}", rank=0)
+        else:
+            trainset_ids, valset_ids, testset_ids = self._train_val_test_ids(
+                perc_load=perc_load,
+                perc_train=perc_train,
+                max_density_matrix_size=max_density_matrix_size,
+            )
 
         # shard indices across MPI ranks
         if self.dist:
@@ -1182,11 +1295,15 @@ class QMugsInference:
         # sequential Schur decoder instead of the dense output head
         self.schur_config = config["NeuralNetwork"].get("SchurDecoder", None)
         self.is_schur = self.schur_config is not None and self.schur_config.get("enable", False)
+        # PhiSNet block-wise matrix head instead of the dense output head
+        self.phisnet_config = config["NeuralNetwork"].get("PhiSNetMatrixHead", None)
+        self.is_phisnet_head = self.phisnet_config is not None and self.phisnet_config.get("enable", False)
 
         # dense trace normalization, set in the composite loss block and applied in training before the loss
         loss_config = config["NeuralNetwork"]["Training"].get("loss") or {}
         self.dense_trace_normalization = (
             not self.is_schur
+            and not self.is_phisnet_head
             and bool(loss_config.get("enabled", False))
             and loss_config.get("provider") == "composite"
             and bool(loss_config.get("density_matrix", {}).get("trace_normalization", False))
@@ -1254,6 +1371,17 @@ class QMugsInference:
                 device=backbone_device, dtype=backbone_dtype
             )
 
+        # attach the PhiSNet matrix head as qmugs_densmat_train.py does, from the saved block
+        # that already holds species_orbitals
+        if self.is_phisnet_head:
+            head_kwargs = {k: v for k, v in self.phisnet_config.items() if k not in ("enable", "basis_table")}
+            backbone_dtype = next(self.model.parameters()).dtype
+            backbone_device = next(self.model.parameters()).device
+            self.model = PhiSNetMatrixModel(self.model, **head_kwargs).to(
+                device=backbone_device, dtype=backbone_dtype
+            )
+            log(f"[INFO] PhiSNet matrix head attached: target={head_kwargs.get('target', 'total')}", rank=0)
+
         # load state dict
         checkpoint = torch.load(self.checkpoint_path, map_location=device)
         state_dict = checkpoint.get("model_state_dict", checkpoint)
@@ -1263,7 +1391,7 @@ class QMugsInference:
         )
         # strict for the Schur decoder: a missing decoder weight would silently give a
         # randomly initialized head
-        missing, unexpected = self.model.load_state_dict(clean_state, strict=self.is_schur)
+        missing, unexpected = self.model.load_state_dict(clean_state, strict=self.is_schur or self.is_phisnet_head)
         if missing:
             log(f"[WARNING] missing keys when loading model: {missing}", rank=0)
         if unexpected:
@@ -1563,7 +1691,7 @@ class QMugsInference:
 
         # max_size is the padded matrix dimension N_pad used by the trained model. The Schur
         # decoder unpads inside its forward, and its stub head width says nothing about N_pad
-        if not self.is_schur:
+        if not (self.is_schur or self.is_phisnet_head):
             if max_size is None:
                 var_config = self.config["NeuralNetwork"]["Variables_of_interest"]
                 if var_config["output_names"] in DENSITY_MATRIX_OUTPUT_NAMES:
@@ -1622,7 +1750,7 @@ class QMugsInference:
                 with self.autocast_ctx:
                     pred = self.model(batch)
 
-                if self.is_schur:
+                if self.is_schur or self.is_phisnet_head:
                     # the decoder unpads inside forward and returns, for every kept conformer,
                     # D_hat and D as dense (n_basis, n_basis) totals: the promolecular baseline is
                     # already added from the batch, so no delta reconstruction happens here
@@ -1666,6 +1794,23 @@ class QMugsInference:
                         # counted but enters no metric, since eigvalsh and the downstream
                         # calculations are undefined on it
                         finite = torch.isfinite(pred_mat)
+                        if not bool(finite.all()) and self.is_phisnet_head:
+                            # the head has no steps, so only the conformer is recorded
+                            log(f"[WARNING] Rank {rank}: non-finite PhiSNet head prediction for "
+                                f"{batch.chembl_id[batch_index]} conf {batch.conformer_id[batch_index]}, n_basis={dim}")
+                            if evaluate:
+                                streaming_state['nonfinite_count'] += 1
+                            if save_per_matrix_metrics:
+                                per_matrix_metrics.append({
+                                    'chembl_id': batch.chembl_id[batch_index],
+                                    'conformer_id': batch.conformer_id[batch_index],
+                                    'density_matrix_dim': dim,
+                                    'natoms': int(batch.natoms_int[batch_index].item()),
+                                    'prediction_finite': False,
+                                })
+                            del pred_mat
+                            del true_mat
+                            continue
                         if not bool(finite.all()):
                             # 1-based step k of the first leading block D_hat_k with a non-finite entry
                             bad = torch.nonzero(~finite)
@@ -1691,21 +1836,27 @@ class QMugsInference:
 
                         # decoder-specific scalars travel with the downstream metrics, which are
                         # aggregated and reduced by name
-                        downstream_metric_values = _schur_metrics(
-                            pred_mat=pred_mat,
-                            true_mat=true_mat,
-                            promolecular_mat=promolecular_mat,
-                            z_pairs=pred['z'][position],
-                            delta=pred['delta'][position],
-                        )
-                        downstream_metric_values['schur_forward_seconds'] = forward_seconds
-                        # scale applied by trace normalization, the number of electrons over the raw electron count
-                        if pred['trace_scale'][position] is not None:
-                            downstream_metric_values['schur_trace_scale'] = float(pred['trace_scale'][position])
-                        downstream_record_values = {
-                            'schur_routing': self.schur_routing,
-                            'prediction_finite': True,
-                        }
+                        if self.is_phisnet_head:
+                            downstream_metric_values = {'phisnet_forward_seconds': forward_seconds}
+                            if 'trace_scale' in pred:
+                                downstream_metric_values['phisnet_trace_scale'] = float(pred['trace_scale'][position])
+                            downstream_record_values = {'prediction_finite': True}
+                        else:
+                            downstream_metric_values = _schur_metrics(
+                                pred_mat=pred_mat,
+                                true_mat=true_mat,
+                                promolecular_mat=promolecular_mat,
+                                z_pairs=pred['z'][position],
+                                delta=pred['delta'][position],
+                            )
+                            downstream_metric_values['schur_forward_seconds'] = forward_seconds
+                            # scale applied by trace normalization, the number of electrons over the raw electron count
+                            if pred['trace_scale'][position] is not None:
+                                downstream_metric_values['schur_trace_scale'] = float(pred['trace_scale'][position])
+                            downstream_record_values = {
+                                'schur_routing': self.schur_routing,
+                                'prediction_finite': True,
+                            }
                         if run_downstream_calculation:
                             calculation_metrics, calculation_records = self.run_downstream_calculations(
                                 downstream_calculations=downstream_calculations,

@@ -33,6 +33,8 @@ from hydragnn.models.PAINNStack import PAINNStack
 from hydragnn.models.MACEStack import MACEStack
 from hydragnn.models.AllScAIPStack import AllScAIPStack
 from hydragnn.models.UMAStack import UMAStack
+from hydragnn.models.PhiSNetStack import PhiSNetStack
+from hydragnn.models.DeepDFTStack import DeepDFTPaiNNStack, DeepDFTSchNetStack
 from hydragnn.models.heterogeneous import (
     HeteroGINStack,
     HeteroSAGEStack,
@@ -274,6 +276,38 @@ def create_model_config(
         uma_vector_head_index=config["Architecture"].get(
             "uma_vector_head_index", model_defaults["uma_vector_head_index"]
         ),
+        # PhiSNet-specific
+        phisnet_graph=config["Architecture"].get(
+            "phisnet_graph", model_defaults["phisnet_graph"]
+        ),
+        phisnet_rbf_initial_gamma=config["Architecture"].get(
+            "phisnet_rbf_initial_gamma", model_defaults["phisnet_rbf_initial_gamma"]
+        ),
+        phisnet_num_residual_pre_x=config["Architecture"].get(
+            "phisnet_num_residual_pre_x", model_defaults["phisnet_num_residual_pre_x"]
+        ),
+        phisnet_num_residual_post_x=config["Architecture"].get(
+            "phisnet_num_residual_post_x", model_defaults["phisnet_num_residual_post_x"]
+        ),
+        phisnet_num_residual_pre_vi=config["Architecture"].get(
+            "phisnet_num_residual_pre_vi", model_defaults["phisnet_num_residual_pre_vi"]
+        ),
+        phisnet_num_residual_pre_vj=config["Architecture"].get(
+            "phisnet_num_residual_pre_vj", model_defaults["phisnet_num_residual_pre_vj"]
+        ),
+        phisnet_num_residual_post_v=config["Architecture"].get(
+            "phisnet_num_residual_post_v", model_defaults["phisnet_num_residual_post_v"]
+        ),
+        phisnet_num_residual_output=config["Architecture"].get(
+            "phisnet_num_residual_output", model_defaults["phisnet_num_residual_output"]
+        ),
+        # DeepDFT-specific
+        deepdft_gaussian_step=config["Architecture"].get(
+            "deepdft_gaussian_step", model_defaults["deepdft_gaussian_step"]
+        ),
+        deepdft_graph=config["Architecture"].get(
+            "deepdft_graph", model_defaults["deepdft_graph"]
+        ),
         hetero_pooling_mode=config["Architecture"].get("hetero_pooling_mode", "sum"),
         node_target_type=config["Architecture"].get("node_target_type", None),
         share_relation_weights=config["Architecture"].get(
@@ -393,6 +427,18 @@ def create_model(
     uma_use_composition_embedding: bool = False,
     uma_equivariant_vector_head: bool = False,
     uma_vector_head_index: int = None,
+    # PhiSNet-specific
+    phisnet_graph: str = "within_cutoff",
+    phisnet_rbf_initial_gamma: float = None,
+    phisnet_num_residual_pre_x: int = 1,
+    phisnet_num_residual_post_x: int = 1,
+    phisnet_num_residual_pre_vi: int = 1,
+    phisnet_num_residual_pre_vj: int = 1,
+    phisnet_num_residual_post_v: int = 1,
+    phisnet_num_residual_output: int = 1,
+    # DeepDFT-specific
+    deepdft_gaussian_step: float = 0.1,
+    deepdft_graph: str = "within_cutoff",
     hetero_pooling_mode: str = "sum",
     node_target_type: str = None,
     share_relation_weights: bool = False,
@@ -1015,6 +1061,102 @@ def create_model(
             use_graph_attr_conditioning=use_graph_attr_conditioning,
             graph_attr_conditioning_mode=graph_attr_conditioning_mode,
         )
+
+    elif mpnn_type == "PhiSNet":
+        # hidden_dim is the number of feature channels, num_conv_layers the number of modular blocks,
+        # max_ell the feature degree, radius the cutoff in Angstrom
+        model = PhiSNetStack(
+            "inv_node_feat, equiv_node_feat, edge_index, edge_rbf, edge_sph",
+            "inv_node_feat, equiv_node_feat, edge_index, edge_rbf, edge_sph",
+            edge_dim,
+            num_radial,
+            radius,
+            max_ell,
+            phisnet_graph,
+            phisnet_rbf_initial_gamma,
+            phisnet_num_residual_pre_x,
+            phisnet_num_residual_post_x,
+            phisnet_num_residual_pre_vi,
+            phisnet_num_residual_pre_vj,
+            phisnet_num_residual_post_v,
+            phisnet_num_residual_output,
+            periodic_boundary_conditions,
+            input_dim,
+            hidden_dim,
+            output_dim,
+            pe_dim,
+            global_attn_engine,
+            global_attn_type,
+            global_attn_heads,
+            output_type,
+            output_heads,
+            activation_function,
+            loss_function_type,
+            equivariance,
+            loss_weights=task_weights,
+            freeze_conv=freeze_conv,
+            initial_bias=initial_bias,
+            num_conv_layers=num_conv_layers,
+            num_nodes=num_nodes,
+            graph_pooling=graph_pooling,
+            max_nodes=max_nodes,
+            use_graph_attr_conditioning=use_graph_attr_conditioning,
+            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
+        )
+
+    elif mpnn_type in ("DeepDFTSchNet", "DeepDFTPaiNN"):
+        # the DeepDFT atom models: hidden_dim is the node state size, num_conv_layers the number of
+        # interaction steps, radius the cutoff in Angstrom; num_radial is the number of sinc functions
+        # of DeepDFTPaiNN, and deepdft_gaussian_step sets the Gaussians of DeepDFTSchNet
+        common_args = dict(
+            loss_weights=task_weights,
+            freeze_conv=freeze_conv,
+            initial_bias=initial_bias,
+            num_conv_layers=num_conv_layers,
+            num_nodes=num_nodes,
+            graph_pooling=graph_pooling,
+            max_nodes=max_nodes,
+            use_graph_attr_conditioning=use_graph_attr_conditioning,
+            graph_attr_conditioning_mode=graph_attr_conditioning_mode,
+        )
+        base_args = (
+            input_dim,
+            hidden_dim,
+            output_dim,
+            pe_dim,
+            global_attn_engine,
+            global_attn_type,
+            global_attn_heads,
+            output_type,
+            output_heads,
+            activation_function,
+            loss_function_type,
+            equivariance,
+        )
+        if mpnn_type == "DeepDFTSchNet":
+            model = DeepDFTSchNetStack(
+                "inv_node_feat, equiv_node_feat, edges, edge_state, edges_distance",
+                "inv_node_feat, equiv_node_feat, edges, edge_state, edges_distance",
+                edge_dim,
+                radius,
+                deepdft_gaussian_step,
+                deepdft_graph,
+                periodic_boundary_conditions,
+                *base_args,
+                **common_args,
+            )
+        else:
+            model = DeepDFTPaiNNStack(
+                "inv_node_feat, equiv_node_feat, edges, edge_state, edges_diff, edges_distance",
+                "inv_node_feat, equiv_node_feat, edges, edge_state, edges_diff, edges_distance",
+                edge_dim,
+                num_radial,
+                radius,
+                deepdft_graph,
+                periodic_boundary_conditions,
+                *base_args,
+                **common_args,
+            )
 
     elif mpnn_type == "HeteroGIN":
         model = HeteroGINStack(

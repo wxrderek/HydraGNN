@@ -21,6 +21,8 @@
 #
 # and add one row to _TERMS. Registered density matrix terms: electron_count, overlap_metric,
 # idempotency, frobenius_total, frobenius_delta (hydragnn/domain_losses/density_matrix.py).
+# Registered electron density terms: density_l2, density_afe (hydragnn/domain_losses/electron_density.py),
+# configured by an "electron_density" block inside the "density_matrix" options group.
 #
 # With "density_matrix": {"trace_normalization": true}, a dense head's prediction is scaled to
 # the number of electrons before the model's own loss and before the terms (transform_prediction).
@@ -38,6 +40,11 @@ from hydragnn.domain_losses.density_matrix import (
     idempotency_term,
     overlap_metric_term,
 )
+from hydragnn.domain_losses.electron_density import (
+    electron_density_views,
+    density_afe_term,
+    density_l2_term,
+)
 
 _TERMS = {
     'electron_count': (density_matrix_views, electron_count_term, 'density_matrix'),
@@ -45,6 +52,8 @@ _TERMS = {
     'idempotency': (density_matrix_views, idempotency_term, 'density_matrix'),
     'frobenius_total': (density_matrix_views, frobenius_total_term, 'density_matrix'),
     'frobenius_delta': (density_matrix_views, frobenius_delta_term, 'density_matrix'),
+    'density_l2': (electron_density_views, density_l2_term, 'density_matrix'),
+    'density_afe': (electron_density_views, density_afe_term, 'density_matrix'),
 }
 
 

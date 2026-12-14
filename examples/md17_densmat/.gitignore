@@ -1,0 +1,12 @@
+*.cube
+*.xyz
+*.png
+*.out
+
+/cube_files
+/.ipynb_checkpoints
+
+/schur_long/
+/loss_trials/
+/architecture_trials/
+/phisnet_runs/

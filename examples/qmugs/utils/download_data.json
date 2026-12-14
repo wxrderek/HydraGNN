@@ -1,5 +1,6 @@
 {
     "data_dir": "/work/xw262/qmugs",
+    "qmugs_data_dir": "/cwork/xw262/qmugs",
     "raw_data_subdir": "raw",
     "wfns_subdir": "wfns",
     "urls": {

@@ -217,7 +217,7 @@ The `data.y_mask` attribute stores this further train and validation mask. The `
 ### Specifying output constraints
 
 **Not implemented (checked 2026-10-22).** `output_constraint_selection` in
-`hydragnn/utils/model/model.py` is a stub and is never called, so the `output_constraints` key
+`hydragnn/models/utils/model.py` is a stub and is never called, so the `output_constraints` key
 below has no effect. For a trace constraint use `density_matrix.trace_normalization` (dense head)
 or `SchurDecoder.trace_normalization`; see "Trace normalization" and "Composite loss terms". The
 original description follows.
@@ -592,7 +592,7 @@ To change the parametric form of the conditioning, edit the `conditioning()` and
 `schur_decoder_test.py` checks that they agree across the width options. The natural second form
 to try is FiLM, `h <- (1 + scale(g)) * h + shift(g)`, which conditions the `z_{k,i}` head on `g`
 without widening the `K^2`-row tensor at all; `Base._ensure_graph_conditioner` in
-`hydragnn/models/Base.py` is an existing implementation to copy the shape of.
+`hydragnn/models/base.py` is an existing implementation to copy the shape of.
 
 **Choosing `target`.** Theorem 2.2 runs the recursion on the total matrix whichever target is
 chosen, because Equation 17's `(D_pro_{k-1} + Delta D_{k-1})` is just `D_{k-1}`. The same latents
@@ -983,9 +983,9 @@ as well as on synthetic matrices. The script exits nonzero if any check fails.
 ## PhiSNet backbone and matrix head
 
 Added 2026-11-19. PhiSNet (Unke et al., NeurIPS 2021, `references/phisnet/`) is ported from the nablaDFT code (MIT
-license, `hydragnn/utils/model/phisnet/LICENSE_nablaDFT.txt`) in two parts:
+license, `hydragnn/models/backends/phisnet/LICENSE_nablaDFT.txt`) in two parts:
 
-- **Backbone, `mpnn_type: "PhiSNet"`** (`hydragnn/models/PhiSNetStack.py`, layers in `hydragnn/utils/model/phisnet/`).
+- **Backbone, `mpnn_type: "PhiSNet"`** (`hydragnn/models/phisnet_stack.py`, layers in `hydragnn/models/backends/phisnet/`).
   - It is task-agnostic.
   - Its degree-0 atomic features are HydraGNN's node features, so graph heads (for example energy), mlp node heads,
     the interatomic potential provider (forces), the dense head and the Schur decoder all work on it unchanged.
@@ -1279,7 +1279,7 @@ orbital embedding — which reads only discrete metadata and nothing continuous 
 was also non-finite, which only NaN weights can do. So the NaN is created in a backward pass and
 written into the shared PAINN backbone by an optimizer step, and the giant dense output head is
 not involved. PAINN carries no normalization: `node_scalar += a_sv * inner_prod` with `inner_prod`
-quadratic in the vector features, iterated over six layers (`hydragnn/models/PAINNStack.py:298`).
+quadratic in the vector features, iterated over six layers (`hydragnn/models/painn_stack.py`).
 
 ## Other Architecture Configs (added for this task)
 

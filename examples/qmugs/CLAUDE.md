@@ -112,7 +112,7 @@ The setup of this directory is as follows:
 - `promolecular_baseline.py`: scores the stored promolecular matrices as a prediction, with the metrics of `QMugsInference`; any dataset in the QMugs layout (moved here from `examples/md17_densmat/utils/` on 2026-11-19)
 - `schur_trace_test.py`: unit tests of the Schur decoder trace normalization, CPU float64
 - `composite_loss_test.py`: unit tests of the composite loss terms in `hydragnn/domain_losses/`, CPU float64
-- `phisnet_test.py`: unit tests of the PhiSNet backbone (`hydragnn/models/PhiSNetStack.py`) and matrix head (`hydragnn/decoders/phisnet/`), CPU float64, including equivalence with the reference code in `references/phisnet/`
+- `phisnet_test.py`: unit tests of the PhiSNet backbone (`hydragnn/models/phisnet_stack.py`) and matrix head (`hydragnn/decoders/phisnet/`), CPU float64, including equivalence with the reference code in `references/phisnet/`
 - `figs.py`: script to run figure plotting given a previous inference run
 - `qmugs_densmat.json`: configuration file for the dense head
 - `qmugs_schur.json`: configuration file for the Schur decoder

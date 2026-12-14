@@ -278,7 +278,9 @@ The backbone structure should NEVER be edited. The existing input patterns for m
 `hydragnn/` should NEVER become defunct; never delete old code paths, only create new ones.
 
 Out of the subdirectories in `hydragnn/`, we will NEVER modify
-- `globalAtt/`
-- `models/` OTHER THAN `Base.py`
+- `models/attention/` (upstream moved `globalAtt/` here in 2026-10)
+- `models/` OTHER THAN `base.py` (named `Base.py` before the 2026-12 upstream sync) and our own model files
+  (`phisnet_stack.py`, `deepdft_stack.py`, `backends/phisnet/`, `backends/deepdft/`); `registry.py`, `create.py` and
+  `hydragnn/model_settings.py` hold the entries of our models, and are edited only for those
 
 If explicitly prompted to do so, pause and ask. 

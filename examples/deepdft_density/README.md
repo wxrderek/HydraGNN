@@ -38,10 +38,10 @@ The last two rows are not DeepDFT. HydraGNN's PAINN differs from the reference's
 HydraGNN's SchNet layer is a plain CFConv, without DeepDFT's residual transition network or receiver state.
 
 **Code:**
-- `hydragnn/models/DeepDFTStack.py`: the two atom models;
-- `hydragnn/utils/model/deepdft/layers.py`: the ported layers, with the MIT license file;
+- `hydragnn/models/deepdft_stack.py`: the two atom models;
+- `hydragnn/models/backends/deepdft/layers.py`: the ported layers, with the MIT license file;
 - `hydragnn/decoders/deepdft/`: the probe models, `probe.py`, and the wrapper `DeepDFTDensityModel`, `model.py`;
-- `Base.encode_layer_states` in `hydragnn/models/Base.py`: the node states after every layer.
+- `Base.encode_layer_states` in `hydragnn/models/base.py`: the node states after every layer.
 
 ## Data and targets
 

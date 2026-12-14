@@ -4,7 +4,7 @@ Author: Derek Wang
 
 This new submodule contains classes for hierarchical graph pooling methods.
 
-Note the working assumption is that global pooling methods are integrated directly into `Base.py`. More sophisticated hierarchical pooling methods live in this submodule.
+Note the working assumption is that global pooling methods are integrated directly into `hydragnn/models/base.py` (upstream `GraphPoolingMixin` in `hydragnn/models/common/pooling.py`). More sophisticated hierarchical pooling methods live in this submodule.
 
 The first pass primarily targets integration with `EGNN` and `PAINN` type message passing.
 We have also not integrated this with the multitask framework, though this would be an
@@ -44,7 +44,7 @@ Every pooler is an `nn.Module` subclassing `BasePool` and provides three things.
 `__init__` derives `pooled_shape = (R, C)` and `pooled_dim = R * C` from
 `compute_pooled_shape`, so the width is never written down twice. **Nodes are rows**: an
 embedding `(R, C)` has `R` pooled rows and `C` per-row width, the transpose of the design
-doc's notation. `hydragnn/models/Base.py` flattens `(num_graphs, R, C)` to
+doc's notation. `hydragnn/models/base.py` flattens `(num_graphs, R, C)` to
 `(num_graphs, pooled_dim)` at the head boundary; that flatten is the single seam a future
 structure-aware head would remove, which is why `pooled_shape` is kept alongside `pooled_dim`.
 
@@ -102,7 +102,7 @@ rows rather than `c`, and it overrides `compute_pooled_shape` accordingly.
 `_POOLERS` in `__init__.py` maps a config string to a class; adding a mechanism means writing
 one class and one row. Current keys: `concat`, `pca_concat`, `isomap_concat`, `tsne_concat`,
 `umap_concat`, `mlp_concat`, `cluster_concat`, `conv_concat`, `attn_concat`. The global
-reductions (`mean`, `add`, `sum`, `max`) are deliberately absent — they stay in `Base.py`.
+reductions (`mean`, `add`, `sum`, `max`) are deliberately absent — they stay in upstream's `GraphPoolingMixin`, which `Base` calls for them.
 
 `graph_pooling` in a `config.json` accepts either a bare string (legacy, e.g. `"mean"`) or an
 object:

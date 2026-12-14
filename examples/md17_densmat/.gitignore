@@ -10,3 +10,6 @@
 /loss_trials/
 /architecture_trials/
 /phisnet_runs/
+/neighbour_cap/
+
+/REPORT-*.md
